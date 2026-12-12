@@ -13,6 +13,8 @@ import com.aimit.domain.model.CandlePoint
 import com.aimit.domain.model.DatabaseMetrics
 import com.aimit.domain.model.FeedStatus
 import com.aimit.domain.model.InstrumentItem
+import com.aimit.domain.model.InstrumentPickerCategory
+import com.aimit.domain.model.InstrumentQuoteRecord
 import com.aimit.domain.model.MarqueeIndexQuote
 import com.aimit.domain.model.PaperAccountSummary
 import com.aimit.domain.model.PositionStatus
@@ -23,6 +25,7 @@ import com.aimit.domain.model.ScreenerTradeSetup
 import com.aimit.domain.model.SyncSummary
 import com.aimit.domain.model.TradeSide
 import com.aimit.domain.model.TradingMode
+import com.aimit.domain.model.UniverseCoverageCounts
 import com.aimit.domain.model.VirtualOrderItem
 import com.aimit.domain.model.VirtualPositionItem
 import com.aimit.domain.model.WatchlistCategory
@@ -36,6 +39,8 @@ import com.aimit.network.WebSocketFeedEvent
 import com.aimit.smc.AgentResultItem
 import com.aimit.smc.AiOrchestrator
 import com.aimit.smc.MarketRegime
+import com.aimit.smc.OptionChainState
+import com.aimit.smc.OptionsDerivativesAnalyzer
 import com.aimit.smc.OrchestratorOutput
 import com.aimit.smc.ResearchSignal
 import com.aimit.smc.ScreenerCandidateInput
@@ -43,6 +48,7 @@ import com.aimit.smc.ScreenerEngine
 import com.aimit.smc.SmcDirection
 import com.aimit.smc.SmcZoneType
 import com.aimit.smc.TechnicalIndicatorEngine
+import com.aimit.smc.TickCvdEngine
 import com.aimit.smc.TrapType
 import com.aimit.smc.ZoneStatus
 import com.aimit.trading.PaperOrderExecutor
@@ -67,6 +73,8 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 class TerminalRepository(
@@ -88,179 +96,236 @@ class TerminalRepository(
   val triggeredAlerts: SharedFlow<PriceAlertItem> = _triggeredAlerts.asSharedFlow()
 
   private val latestOpenInterestByToken = HashMap<String, Long>()
+  private val tickCvdMutex = Mutex()
+  val tickCvdEngine = TickCvdEngine()
 
   fun lastDetectedPublicIp(): String? = smartApiAdapter.lastDetectedPublicIp
 
   suspend fun ensureInitialized() =
     withContext(Dispatchers.IO) {
       database.appSettingsQueries.insertDefaultSettingsIfEmpty(currentTimeMillis())
-      // Purge any previously corrupted MCX option rows (e.g., NATURALGAS19FEB27100CE) under COMMODITY
       database.watchlistQueries.deleteCorruptedCommodityOptions()
-      val existingWatchlistCount = database.watchlistQueries.countWatchlistItems().executeAsOne()
-      if (existingWatchlistCount < MarketUniverseCatalog.ALL_SEED_INSTRUMENTS.size.toLong()) {
-        val now = currentTimeMillis()
-        database.transaction {
-          MarketUniverseCatalog.ALL_SEED_INSTRUMENTS.forEach { spec ->
-            database.watchlistQueries.insertWatchlistItemIgnore(
-              token = spec.token,
-              symbol = spec.symbol,
-              name = spec.name,
-              exch_seg = spec.exchangeSegment,
-              category = spec.category.name,
-              is_pinned = if (spec.isPinned) 1L else 0L,
-              lot_size = spec.lotSize,
-              tick_size = spec.tickSize,
-              last_price = 0.0,
-              change_pct = 0.0,
-              open_interest = 0L,
-              updated_at = now,
-            )
-          }
-        }
-      }
-    }
+      database.watchlistQueries.deletePlaceholderWatchlistItems()
+      database.instrumentsQueries.deletePlaceholderInstruments()
 
-  private fun seedFallbackBenchmarkInstruments() {
-    database.transaction {
-      MarketUniverseCatalog.INDICES.forEach { spec ->
-        database.instrumentsQueries.upsertInstrument(
-          token = spec.token,
-          symbol = spec.symbol,
-          name = spec.name,
-          expiry = "",
-          strike = -1.0,
-          lot_size = spec.lotSize,
-          instrument_type = "INDEX",
-          exch_seg = spec.exchangeSegment,
-          tick_size = spec.tickSize,
-        )
-      }
-      MarketUniverseCatalog.ALL_SEED_INSTRUMENTS
-        .filter { !isPlaceholderToken(it.token) && it.category == WatchlistCategory.NSE500 }
-        .forEach { spec ->
-          database.instrumentsQueries.upsertInstrument(
+      val existingQuotes =
+        database.instrumentQuotesQueries.getAllInstrumentQuotes().executeAsList().associateBy { it.token }
+      val now = currentTimeMillis()
+      database.transaction {
+        MarketUniverseCatalog.ALL_SEED_INSTRUMENTS.forEach { spec ->
+          val q = existingQuotes[spec.token]
+          database.watchlistQueries.insertWatchlistItemIgnore(
             token = spec.token,
             symbol = spec.symbol,
             name = spec.name,
-            expiry = "",
-            strike = -1.0,
-            lot_size = spec.lotSize,
-            instrument_type = "EQ",
             exch_seg = spec.exchangeSegment,
+            category = spec.category.name,
+            is_pinned = if (spec.isPinned) 1L else 0L,
+            lot_size = spec.lotSize,
             tick_size = spec.tickSize,
+            last_price = q?.ltp ?: 0.0,
+            change_pct = q?.change_pct ?: 0.0,
+            open_interest = q?.open_interest ?: 0L,
+            updated_at = q?.updated_at ?: now,
           )
         }
+      }
     }
-  }
 
   private fun reconcileWatchlistTokensFromMaster() {
     database.watchlistQueries.deleteCorruptedCommodityOptions()
-    val allWatchlist = database.watchlistQueries.getAllWatchlistItems().executeAsList()
-    val placeholderRows = allWatchlist.filter { isPlaceholderToken(it.token) }
+    database.watchlistQueries.deletePlaceholderWatchlistItems()
+    database.instrumentsQueries.deletePlaceholderInstruments()
+
+    val existingQuotes =
+      database.instrumentQuotesQueries.getAllInstrumentQuotes().executeAsList().associateBy { it.token }
+    val pinnedBenchmarks =
+      setOf(
+        "RELIANCE", "TCS", "HDFCBANK", "INFY", "ICICIBANK", "SBIN", "BHARTIARTL", "ITC",
+        "LT", "AXISBANK", "KOTAKBANK", "BAJFINANCE", "TATAMOTORS", "MARUTI", "SUNPHARMA",
+        "TITAN", "ADANIENT", "HCLTECH",
+      )
     val now = currentTimeMillis()
 
-    database.transaction {
-      placeholderRows.forEach { item ->
-        val baseSymbol = item.symbol.removeSuffix(" FUT").trim()
-        val candidates = database.instrumentsQueries.searchInstruments(baseSymbol, baseSymbol).executeAsList()
-        val match =
-          when {
-            item.category == WatchlistCategory.COMMODITY.name || item.exch_seg.equals("MCX", ignoreCase = true) ->
-              candidates
-                .filter {
-                  it.exch_seg.equals("MCX", ignoreCase = true) &&
-                    it.instrument_type.equals("FUTCOM", ignoreCase = true) &&
-                    !it.symbol.endsWith("CE", ignoreCase = true) &&
-                    !it.symbol.endsWith("PE", ignoreCase = true) &&
-                    (it.name.equals(baseSymbol, ignoreCase = true) ||
-                      it.symbol.startsWith(baseSymbol, ignoreCase = true))
-                }
-                .minByOrNull { it.symbol.length }
-            item.category == WatchlistCategory.FUTURES.name || item.category == WatchlistCategory.DERIVATIVE_FO.name ->
-              candidates
-                .filter {
-                  (it.exch_seg.equals("NFO", ignoreCase = true) || it.exch_seg.equals("BFO", ignoreCase = true)) &&
-                    (it.instrument_type.equals("FUTIDX", ignoreCase = true) || it.instrument_type.equals("FUTSTK", ignoreCase = true)) &&
-                    (it.name.equals(baseSymbol, ignoreCase = true) || it.symbol.startsWith(baseSymbol, ignoreCase = true))
-                }
-                .minByOrNull { it.symbol.length }
-            item.category == WatchlistCategory.OPTIONS.name ->
-              candidates
-                .filter {
-                  (it.exch_seg.equals("NFO", ignoreCase = true) || it.exch_seg.equals("BFO", ignoreCase = true)) &&
-                    it.instrument_type.startsWith("OPT", ignoreCase = true) &&
-                    (it.name.equals(baseSymbol, ignoreCase = true) || it.symbol.startsWith(baseSymbol, ignoreCase = true))
-                }
-                .minByOrNull { it.symbol.length }
-            else ->
-              candidates.firstOrNull {
-                it.exch_seg.equals("NSE", ignoreCase = true) &&
-                  (it.instrument_type.isBlank() || it.instrument_type.equals("EQ", ignoreCase = true)) &&
-                  (it.symbol.equals("$baseSymbol-EQ", ignoreCase = true) ||
-                    it.name.equals(baseSymbol, ignoreCase = true))
-              }
-          }
+    fun upsertWithPreservedQuote(
+      token: String,
+      symbol: String,
+      name: String,
+      exchSeg: String,
+      category: WatchlistCategory,
+      isPinned: Boolean,
+      lotSize: Long,
+      tickSize: Double,
+    ) {
+      val q = existingQuotes[token]
+      database.watchlistQueries.upsertWatchlistItem(
+        token = token,
+        symbol = symbol,
+        name = name,
+        exch_seg = exchSeg,
+        category = category.name,
+        is_pinned = if (isPinned) 1L else 0L,
+        lot_size = lotSize.coerceAtLeast(1L),
+        tick_size = tickSize.takeIf { it > 0.0 } ?: 0.05,
+        last_price = q?.ltp ?: 0.0,
+        change_pct = q?.change_pct ?: 0.0,
+        open_interest = q?.open_interest ?: 0L,
+        updated_at = q?.updated_at ?: now,
+      )
+    }
 
-        if (match != null && !isPlaceholderToken(match.token)) {
-          database.watchlistQueries.deleteWatchlistByToken(item.token)
-          database.watchlistQueries.upsertWatchlistItem(
-            token = match.token,
-            symbol = match.symbol.removeSuffix("-EQ"),
-            name = match.name.ifBlank { item.name },
-            exch_seg = match.exch_seg,
-            category = item.category,
-            is_pinned = item.is_pinned,
-            lot_size = match.lot_size,
-            tick_size = match.tick_size,
-            last_price = item.last_price,
-            change_pct = item.change_pct,
-            open_interest = item.open_interest,
-            updated_at = now,
-          )
+    val equities = database.instrumentsQueries.getEquitiesFromMaster().executeAsList()
+    val nifty500Equities =
+      equities
+        .filter { row -> !isPlaceholderToken(row.token) && MarketUniverseCatalog.isNifty500Symbol(row.symbol) }
+        .sortedBy { if (it.exch_seg.equals("NSE", ignoreCase = true) && it.symbol.endsWith("-EQ", ignoreCase = true)) 0 else 1 }
+        .distinctBy { it.symbol.removeSuffix("-EQ").uppercase() }
+
+    val futures = database.instrumentsQueries.getFuturesFromMaster().executeAsList()
+    val activeFoFutures =
+      futures
+        .filter { row ->
+          !isPlaceholderToken(row.token) &&
+            (row.exch_seg.equals("NFO", ignoreCase = true) || row.exch_seg.equals("BFO", ignoreCase = true)) &&
+            (row.instrument_type.equals("FUTIDX", ignoreCase = true) || row.instrument_type.equals("FUTSTK", ignoreCase = true))
+        }
+        .groupBy { "${it.exch_seg.uppercase()}_${it.name.ifBlank { it.symbol }.uppercase()}" }
+        .mapNotNull { (_, group) ->
+          group.minByOrNull { OptionsDerivativesAnalyzer.parseExpirySortKey(it.expiry) }
+        }
+
+    val activeMcxFutures =
+      futures
+        .filter { row ->
+          !isPlaceholderToken(row.token) &&
+            row.exch_seg.equals("MCX", ignoreCase = true) &&
+            row.instrument_type.equals("FUTCOM", ignoreCase = true) &&
+            !row.symbol.endsWith("CE", ignoreCase = true) &&
+            !row.symbol.endsWith("PE", ignoreCase = true) &&
+            MarketUniverseCatalog.COMMODITY_ROOTS.contains(row.name.trim().uppercase())
+        }
+        .groupBy { it.name.trim().uppercase() }
+        .mapNotNull { (_, group) ->
+          group.minByOrNull { OptionsDerivativesAnalyzer.parseExpirySortKey(it.expiry) }
+        }
+
+    val indexOptionContracts =
+      buildList {
+        listOf("NIFTY" to "NFO", "BANKNIFTY" to "NFO", "SENSEX" to "BFO").forEach { (root, exch) ->
+          val allForRoot =
+            database.instrumentsQueries.getOptionChainContracts(root, exch).executeAsList()
+              .filter { !isPlaceholderToken(it.token) }
+          if (allForRoot.isNotEmpty()) {
+            val nearestExpiry =
+              allForRoot
+                .map { it.expiry }
+                .distinct()
+                .minByOrNull { OptionsDerivativesAnalyzer.parseExpirySortKey(it) }
+                ?: ""
+            val expiryRows = allForRoot.filter { it.expiry.equals(nearestExpiry, ignoreCase = true) }
+            val spotHint =
+              existingQuotes[MarketUniverseCatalog.INDICES.firstOrNull { it.symbol == root }?.token ?: ""]?.ltp
+                ?.takeIf { it > 0.0 }
+                ?: run {
+                  val sortedStrikes = expiryRows.map { OptionsDerivativesAnalyzer.normalizeStrike(it.strike, it.symbol) }.filter { it > 0.0 }.sorted()
+                  if (sortedStrikes.isNotEmpty()) sortedStrikes[sortedStrikes.size / 2] else 0.0
+                }
+            val selected =
+              expiryRows
+                .sortedBy {
+                  val sNorm = OptionsDerivativesAnalyzer.normalizeStrike(it.strike, it.symbol)
+                  if (spotHint > 0.0) kotlin.math.abs(sNorm - spotHint) else sNorm
+                }
+                .take(40)
+            addAll(selected)
+          }
         }
       }
 
-      // Populate top active NFO/BFO Futures into FUTURES tab & Options into OPTIONS tab
-      val derivatives =
-        database.instrumentsQueries
-          .getDerivativesFromMaster()
-          .executeAsList()
-          .filter {
-            (it.exch_seg.equals("NFO", ignoreCase = true) || it.exch_seg.equals("BFO", ignoreCase = true)) &&
-              !isPlaceholderToken(it.token)
-          }
+    val stockOptionSamples =
+      database.instrumentsQueries.getDerivativesFromMaster().executeAsList()
+        .filter { !isPlaceholderToken(it.token) && it.instrument_type.equals("OPTSTK", ignoreCase = true) }
+        .groupBy { it.name.trim().uppercase() }
+        .values
+        .mapNotNull { group ->
+          val nearExp = group.map { it.expiry }.distinct().minByOrNull { OptionsDerivativesAnalyzer.parseExpirySortKey(it) }
+          group.filter { it.expiry.equals(nearExp, ignoreCase = true) }.take(2)
+        }
+        .flatten()
+        .take(120)
 
-      derivatives.filter { it.instrument_type.startsWith("FUT", ignoreCase = true) }.take(25).forEachIndexed { idx, fo ->
-        database.watchlistQueries.insertWatchlistItemIgnore(
-          token = fo.token,
-          symbol = fo.symbol,
-          name = "${fo.name} ${fo.instrument_type} ${fo.expiry}".trim(),
-          exch_seg = fo.exch_seg,
-          category = WatchlistCategory.FUTURES.name,
-          is_pinned = if (idx < 4) 1L else 0L,
-          lot_size = fo.lot_size,
-          tick_size = fo.tick_size,
-          last_price = 0.0,
-          change_pct = 0.0,
-          open_interest = 0L,
-          updated_at = now,
+    database.transaction {
+      // 1. Real Benchmarks / Indices
+      MarketUniverseCatalog.INDICES.forEach { spec ->
+        upsertWithPreservedQuote(
+          token = spec.token,
+          symbol = spec.symbol,
+          name = spec.name,
+          exchSeg = spec.exchangeSegment,
+          category = WatchlistCategory.INDEX,
+          isPinned = true,
+          lotSize = spec.lotSize,
+          tickSize = spec.tickSize,
         )
       }
 
-      derivatives.filter { it.instrument_type.startsWith("OPT", ignoreCase = true) }.take(25).forEachIndexed { idx, opt ->
-        database.watchlistQueries.insertWatchlistItemIgnore(
+      // 2. All Real NIFTY 500 Stocks downloaded from SmartAPI Master
+      nifty500Equities.forEach { eq ->
+        val cleanSym = eq.symbol.removeSuffix("-EQ").uppercase()
+        upsertWithPreservedQuote(
+          token = eq.token,
+          symbol = cleanSym,
+          name = eq.name.ifBlank { cleanSym },
+          exchSeg = eq.exch_seg,
+          category = WatchlistCategory.NSE500,
+          isPinned = cleanSym in pinnedBenchmarks,
+          lotSize = eq.lot_size,
+          tickSize = eq.tick_size,
+        )
+      }
+
+      // 3. Nearest-Expiry Futures for ALL F&O Stocks & Indices
+      activeFoFutures.forEach { fut ->
+        val isIdx = fut.instrument_type.equals("FUTIDX", ignoreCase = true)
+        upsertWithPreservedQuote(
+          token = fut.token,
+          symbol = fut.symbol,
+          name = "${fut.name} ${fut.expiry}".trim(),
+          exchSeg = fut.exch_seg,
+          category = WatchlistCategory.FUTURES,
+          isPinned = isIdx,
+          lotSize = fut.lot_size,
+          tickSize = fut.tick_size,
+        )
+      }
+
+      // 4. MCX Commodity Active Futures
+      activeMcxFutures.forEach { cmd ->
+        val root = cmd.name.trim().uppercase()
+        upsertWithPreservedQuote(
+          token = cmd.token,
+          symbol = cmd.symbol,
+          name = "$root ${cmd.expiry}".trim(),
+          exchSeg = cmd.exch_seg,
+          category = WatchlistCategory.COMMODITY,
+          isPinned = root in setOf("GOLD", "SILVER", "CRUDEOIL", "NATURALGAS"),
+          lotSize = cmd.lot_size,
+          tickSize = cmd.tick_size,
+        )
+      }
+
+      // 5. Nearest-Expiry Option Chain contracts for NIFTY, BANKNIFTY, SENSEX + top F&O stock options
+      (indexOptionContracts + stockOptionSamples).forEach { opt ->
+        val normStrike = OptionsDerivativesAnalyzer.normalizeStrike(opt.strike, opt.symbol)
+        upsertWithPreservedQuote(
           token = opt.token,
           symbol = opt.symbol,
-          name = "${opt.name} ${opt.strike.toInt()} ${opt.instrument_type}".trim(),
-          exch_seg = opt.exch_seg,
-          category = WatchlistCategory.OPTIONS.name,
-          is_pinned = if (idx < 4) 1L else 0L,
-          lot_size = opt.lot_size,
-          tick_size = opt.tick_size,
-          last_price = 0.0,
-          change_pct = 0.0,
-          open_interest = 0L,
-          updated_at = now,
+          name = "${opt.name} ${if (normStrike > 0.0) normStrike.toLong().toString() else ""} ${opt.instrument_type}".trim(),
+          exchSeg = opt.exch_seg,
+          category = WatchlistCategory.OPTIONS,
+          isPinned = opt.instrument_type.equals("OPTIDX", ignoreCase = true),
+          lotSize = opt.lot_size,
+          tickSize = opt.tick_size,
         )
       }
     }
@@ -271,7 +336,6 @@ class TerminalRepository(
       if (!isPlaceholderToken(item.token)) return@withContext item
 
       val baseSymbol = item.symbol.removeSuffix(" FUT").trim()
-      // 1. Check local instruments table strictly matched by asset class
       val localMatch =
         database.instrumentsQueries
           .searchInstruments(baseSymbol, baseSymbol)
@@ -791,48 +855,160 @@ class TerminalRepository(
       )
     }
 
-  suspend fun searchInstruments(query: String): List<InstrumentItem> =
+  suspend fun searchInstruments(
+    query: String,
+    category: InstrumentPickerCategory = InstrumentPickerCategory.ALL,
+  ): List<InstrumentItem> =
     withContext(Dispatchers.IO) {
       val trimmed = query.trim()
-      val fromMaster =
-        database.instrumentsQueries
-          .searchInstruments(trimmed, trimmed)
-          .executeAsList()
-          .map { row ->
-            InstrumentItem(
-              token = row.token,
-              symbol = row.symbol,
-              name = row.name,
-              expiry = row.expiry,
-              strike = row.strike,
-              lotSize = row.lot_size,
-              instrumentType = row.instrument_type,
-              exchangeSegment = row.exch_seg,
-              tickSize = row.tick_size,
-            )
-          }
 
-      val fromWatchlist =
-        database.watchlistQueries
-          .searchWatchlist(trimmed, trimmed)
-          .executeAsList()
-          .map { row ->
-            InstrumentItem(
-              token = row.token,
-              symbol = row.symbol,
-              name = row.name,
-              expiry = "",
-              strike = -1.0,
-              lotSize = row.lot_size,
-              instrumentType = row.category,
-              exchangeSegment = row.exch_seg,
-              tickSize = row.tick_size,
-            )
-          }
+      fun com.aimit.db.Instruments.toItem(): InstrumentItem =
+        InstrumentItem(
+          token = token,
+          symbol = symbol,
+          name = name,
+          expiry = expiry,
+          strike = strike,
+          lotSize = lot_size,
+          instrumentType = instrument_type,
+          exchangeSegment = exch_seg,
+          tickSize = tick_size,
+        )
 
-      (fromMaster + fromWatchlist)
-        .distinctBy { "${it.exchangeSegment}_${it.symbol.removeSuffix("-EQ")}" }
-        .take(120)
+      fun matchesQuery(item: InstrumentItem): Boolean {
+        if (trimmed.isBlank()) return true
+        return item.symbol.contains(trimmed, ignoreCase = true) ||
+          item.name.contains(trimmed, ignoreCase = true) ||
+          item.token.equals(trimmed, ignoreCase = true)
+      }
+
+      when (category) {
+        InstrumentPickerCategory.STOCKS_500 -> {
+          database.instrumentsQueries.getEquitiesFromMaster().executeAsList()
+            .filter { !isPlaceholderToken(it.token) && MarketUniverseCatalog.isNifty500Symbol(it.symbol) }
+            .sortedBy { if (it.exch_seg.equals("NSE", ignoreCase = true) && it.symbol.endsWith("-EQ", ignoreCase = true)) 0 else 1 }
+            .distinctBy { it.symbol.removeSuffix("-EQ").uppercase() }
+            .map { it.toItem() }
+            .filter { matchesQuery(it) }
+        }
+        InstrumentPickerCategory.INDICES -> {
+          val fromDb =
+            database.instrumentsQueries.getIndicesFromMaster().executeAsList()
+              .filter { !isPlaceholderToken(it.token) }
+              .map { it.toItem() }
+          val seeds =
+            MarketUniverseCatalog.INDICES.map {
+              InstrumentItem(
+                token = it.token,
+                symbol = it.symbol,
+                name = it.name,
+                expiry = "",
+                strike = -1.0,
+                lotSize = it.lotSize,
+                instrumentType = "INDEX",
+                exchangeSegment = it.exchangeSegment,
+                tickSize = it.tickSize,
+              )
+            }
+          (seeds + fromDb)
+            .distinctBy { "${it.exchangeSegment}_${it.symbol.uppercase()}" }
+            .filter { matchesQuery(it) }
+        }
+        InstrumentPickerCategory.FUTURES -> {
+          database.instrumentsQueries.getFuturesFromMaster().executeAsList()
+            .filter {
+              !isPlaceholderToken(it.token) &&
+                (it.exch_seg.equals("NFO", ignoreCase = true) || it.exch_seg.equals("BFO", ignoreCase = true))
+            }
+            .sortedBy { OptionsDerivativesAnalyzer.parseExpirySortKey(it.expiry) }
+            .map { it.toItem() }
+            .filter { matchesQuery(it) }
+            .take(600)
+        }
+        InstrumentPickerCategory.OPTIONS -> {
+          database.instrumentsQueries.getDerivativesFromMaster().executeAsList()
+            .filter {
+              !isPlaceholderToken(it.token) &&
+                it.instrument_type.startsWith("OPT", ignoreCase = true)
+            }
+            .sortedBy { OptionsDerivativesAnalyzer.parseExpirySortKey(it.expiry) }
+            .map { it.toItem() }
+            .filter { matchesQuery(it) }
+            .take(600)
+        }
+        InstrumentPickerCategory.MCX -> {
+          database.instrumentsQueries.getFuturesFromMaster().executeAsList()
+            .filter {
+              !isPlaceholderToken(it.token) &&
+                it.exch_seg.equals("MCX", ignoreCase = true) &&
+                !it.symbol.endsWith("CE", ignoreCase = true) &&
+                !it.symbol.endsWith("PE", ignoreCase = true)
+            }
+            .sortedBy { OptionsDerivativesAnalyzer.parseExpirySortKey(it.expiry) }
+            .map { it.toItem() }
+            .filter { matchesQuery(it) }
+            .take(250)
+        }
+        InstrumentPickerCategory.ALL -> {
+          if (trimmed.isNotBlank()) {
+            val fromMaster =
+              database.instrumentsQueries
+                .searchInstruments(trimmed, trimmed)
+                .executeAsList()
+                .filter { !isPlaceholderToken(it.token) }
+                .map { it.toItem() }
+
+            val fromWatchlist =
+              database.watchlistQueries
+                .searchWatchlist(trimmed, trimmed)
+                .executeAsList()
+                .filter { !isPlaceholderToken(it.token) }
+                .map { row ->
+                  InstrumentItem(
+                    token = row.token,
+                    symbol = row.symbol,
+                    name = row.name,
+                    expiry = "",
+                    strike = -1.0,
+                    lotSize = row.lot_size,
+                    instrumentType = row.category,
+                    exchangeSegment = row.exch_seg,
+                    tickSize = row.tick_size,
+                  )
+                }
+
+            (fromMaster + fromWatchlist)
+              .distinctBy { "${it.exchangeSegment}_${it.token}" }
+              .take(500)
+          } else {
+            val fromWatchlist =
+              database.watchlistQueries
+                .getAllWatchlistItems()
+                .executeAsList()
+                .filter { !isPlaceholderToken(it.token) }
+                .map { row ->
+                  InstrumentItem(
+                    token = row.token,
+                    symbol = row.symbol,
+                    name = row.name,
+                    expiry = "",
+                    strike = -1.0,
+                    lotSize = row.lot_size,
+                    instrumentType = row.category,
+                    exchangeSegment = row.exch_seg,
+                    tickSize = row.tick_size,
+                  )
+                }
+            val eqMaster =
+              database.instrumentsQueries.getEquitiesFromMaster().executeAsList()
+                .filter { !isPlaceholderToken(it.token) && MarketUniverseCatalog.isNifty500Symbol(it.symbol) }
+                .map { it.toItem() }
+            (fromWatchlist + eqMaster)
+              .distinctBy { "${it.exchangeSegment}_${it.token}" }
+              .take(650)
+          }
+        }
+      }
     }
 
   suspend fun updateTradingMode(mode: TradingMode) =
@@ -942,7 +1118,7 @@ class TerminalRepository(
           if (tok.isBlank() || isPlaceholderToken(tok)) return
           val key = exch.trim().uppercase()
           val list = grouped.getOrPut(key) { mutableListOf() }
-          if (tok !in list && grouped.values.sumOf { it.size } < 40) {
+          if (tok !in list && grouped.values.sumOf { it.size } < 320) {
             list.add(tok)
           }
         }
@@ -950,8 +1126,30 @@ class TerminalRepository(
         addToken(activeExchange, activeToken)
         MarketUniverseCatalog.INDICES.forEach { addToken(it.exchangeSegment, it.token) }
 
-        val pinned = database.watchlistQueries.getPinnedWatchlistItems().executeAsList()
-        pinned.forEach { row -> addToken(row.exch_seg, row.token) }
+        val allWatchlist = database.watchlistQueries.getAllWatchlistItems().executeAsList()
+        // Priority 1: Pinned benchmarks, Index Futures, MCX Commodities
+        allWatchlist
+          .filter {
+            it.is_pinned == 1L ||
+              it.category == WatchlistCategory.INDEX.name ||
+              it.category == WatchlistCategory.COMMODITY.name
+          }
+          .forEach { row -> addToken(row.exch_seg, row.token) }
+        // Priority 2: NIFTY/BANKNIFTY/SENSEX Option Chain contracts + Active Futures
+        allWatchlist
+          .filter { it.category == WatchlistCategory.OPTIONS.name }
+          .take(90)
+          .forEach { row -> addToken(row.exch_seg, row.token) }
+        allWatchlist
+          .filter { it.category == WatchlistCategory.FUTURES.name }
+          .take(60)
+          .forEach { row -> addToken(row.exch_seg, row.token) }
+        // Priority 3: NIFTY 500 equities
+        allWatchlist
+          .filter { it.category == WatchlistCategory.NSE500.name }
+          .take(140)
+          .forEach { row -> addToken(row.exch_seg, row.token) }
+
         grouped
       }
 
@@ -964,6 +1162,45 @@ class TerminalRepository(
         tokensByExchange = tokensByExchange,
         mode = SmartApiWebSocketAdapter.MODE_SNAP_QUOTE,
       )
+    )
+  }
+
+  private fun persistQuoteToDb(
+    token: String,
+    exchangeSegment: String,
+    ltp: Double,
+    netChange: Double,
+    changePct: Double,
+    openInterest: Long,
+    volume: Long,
+    dayOpen: Double,
+    dayHigh: Double,
+    dayLow: Double,
+    prevClose: Double,
+  ) {
+    if (token.isBlank() || isPlaceholderToken(token) || ltp <= 0.0) return
+    val now = currentTimeMillis()
+    val roundedPct = ((changePct * 100.0).roundToInt() / 100.0)
+    database.instrumentQuotesQueries.upsertInstrumentQuote(
+      token = token,
+      exch_seg = exchangeSegment.ifBlank { "NSE" },
+      ltp = ltp,
+      net_change = netChange,
+      change_pct = roundedPct,
+      open_interest = openInterest,
+      volume = volume,
+      day_open = dayOpen,
+      day_high = dayHigh,
+      day_low = dayLow,
+      prev_close = prevClose,
+      updated_at = now,
+    )
+    database.watchlistQueries.updateWatchlistQuote(
+      last_price = ltp,
+      change_pct = roundedPct,
+      open_interest = openInterest,
+      updated_at = now,
+      token = token,
     )
   }
 
@@ -980,15 +1217,21 @@ class TerminalRepository(
       val ltp = tick.lastTradedPrice
       val tickVol = tick.lastTradedQty.coerceAtLeast(0L)
       val refClose = if (tick.prevClose > 0.0) tick.prevClose else ltp
-      val changePct = if (refClose > 0.0) ((ltp - refClose) / refClose) * 100.0 else 0.0
+      val netChange = if (refClose > 0.0) ltp - refClose else 0.0
+      val changePct = if (refClose > 0.0) (netChange / refClose) * 100.0 else 0.0
 
-      // Always keep Watchlist quote + Alerts + Open Positions updated for every incoming token
-      database.watchlistQueries.updateWatchlistQuote(
-        last_price = ltp,
-        change_pct = ((changePct * 100.0).roundToInt() / 100.0),
-        open_interest = tick.openInterest,
-        updated_at = currentTimeMillis(),
+      persistQuoteToDb(
         token = resolvedToken,
+        exchangeSegment = exchange,
+        ltp = ltp,
+        netChange = netChange,
+        changePct = changePct,
+        openInterest = tick.openInterest,
+        volume = tick.volumeForDay,
+        dayOpen = tick.dayOpen,
+        dayHigh = tick.dayHigh,
+        dayLow = tick.dayLow,
+        prevClose = refClose,
       )
 
       evaluatePriceAlertsForTick(
@@ -997,6 +1240,15 @@ class TerminalRepository(
       )
 
       updateOpenPositionsOnLiveTick(token = resolvedToken, ltp = ltp)
+
+      val activeBucketMs = computeBucketIntervalMs(timeframe)
+      tickCvdMutex.withLock {
+        tickCvdEngine.onTick(
+          tick = tick.copy(token = resolvedToken),
+          exchangeSegment = exchange,
+          tfMs = activeBucketMs,
+        )
+      }
 
       // Update live OHLCV buckets across ALL timeframes for active token & key MTF buckets for background instruments
       val targetTimeframes =
@@ -1240,6 +1492,11 @@ class TerminalRepository(
         )
 
       val prevOi = latestOpenInterestByToken[token] ?: 0L
+      val tfIntervalMs = computeBucketIntervalMs(timeframe)
+      val realTickDeltas =
+        tickCvdMutex.withLock {
+          tickCvdEngine.deltaForCandles(token = token, candles = candles, tfMs = tfIntervalMs)
+        }
       val output =
         aiOrchestrator.evaluate(
           token = token,
@@ -1255,6 +1512,7 @@ class TerminalRepository(
           instrumentType = resolvedInstType,
           candlesByTimeframe = candlesMap,
           availableDerivatives = matchingDerivatives,
+          realTickDeltas = realTickDeltas,
         )
 
       if (candles.isEmpty()) return@withContext output
@@ -1346,7 +1604,7 @@ class TerminalRepository(
                   it.category == WatchlistCategory.COMMODITY.name ||
                   it.is_pinned == 1L)
             }
-            .take(45)
+            .take(50)
 
         val grouped =
           toFetch.groupBy { it.exch_seg.uppercase() }.mapValues { (_, list) -> list.map { it.token } }
@@ -1362,17 +1620,22 @@ class TerminalRepository(
             )
           val fetched = quoteRes.getOrNull().orEmpty()
           if (fetched.isNotEmpty()) {
-            val now = currentTimeMillis()
             database.transaction {
               fetched.forEach { q ->
                 val tok = q.symbolToken.trim()
                 if (tok.isNotBlank() && q.ltp > 0.0) {
-                  database.watchlistQueries.updateWatchlistQuote(
-                    last_price = q.ltp,
-                    change_pct = ((q.percentChange * 100.0).roundToInt() / 100.0),
-                    open_interest = q.opnInterest,
-                    updated_at = now,
+                  persistQuoteToDb(
                     token = tok,
+                    exchangeSegment = q.exchange.ifBlank { "NSE" },
+                    ltp = q.ltp,
+                    netChange = q.netChange,
+                    changePct = q.percentChange,
+                    openInterest = q.opnInterest,
+                    volume = q.tradeVolume,
+                    dayOpen = q.open,
+                    dayHigh = q.high,
+                    dayLow = q.low,
+                    prevClose = q.close,
                   )
                 }
               }
@@ -1403,6 +1666,251 @@ class TerminalRepository(
           )
         }
     }
+
+  suspend fun syncUniverseQuotesToDatabase(
+    maxTokens: Int = 350,
+    onProgress: (String) -> Unit = {},
+  ): Int =
+    withContext(Dispatchers.IO) {
+      val s = database.appSettingsQueries.getSettings().executeAsOneOrNull()
+        ?: return@withContext 0
+      if (s.jwt_token.isBlank() || s.api_key.isBlank()) return@withContext 0
+
+      val watchlist = database.watchlistQueries.getAllWatchlistItems().executeAsList()
+      val prioritizedTokens =
+        buildList {
+          addAll(watchlist.filter { it.category == WatchlistCategory.INDEX.name })
+          addAll(watchlist.filter { it.category == WatchlistCategory.COMMODITY.name })
+          addAll(watchlist.filter { it.category == WatchlistCategory.OPTIONS.name }.take(96))
+          addAll(watchlist.filter { it.category == WatchlistCategory.FUTURES.name }.take(80))
+          addAll(watchlist.filter { it.category == WatchlistCategory.NSE500.name }.take(180))
+        }
+          .filter { !isPlaceholderToken(it.token) }
+          .distinctBy { "${it.exch_seg}_${it.token}" }
+          .take(maxTokens)
+
+      if (prioritizedTokens.isEmpty()) return@withContext 0
+
+      var updatedCount = 0
+      val chunks = prioritizedTokens.chunked(50)
+      chunks.forEachIndexed { idx, chunk ->
+        onProgress("Syncing real-time quotes (${idx + 1}/${chunks.size}) -> NIFTY 500, F&O & Option Chain...")
+        val grouped =
+          chunk.groupBy { it.exch_seg.uppercase() }.mapValues { (_, items) -> items.map { it.token } }
+        try {
+          val res =
+            smartApiAdapter.fetchMarketQuote(
+              apiKey = s.api_key,
+              jwtToken = s.jwt_token,
+              mode = "FULL",
+              exchangeTokens = grouped,
+              refreshToken = s.refresh_token,
+            )
+          val quotes = res.getOrNull().orEmpty()
+          if (quotes.isNotEmpty()) {
+            database.transaction {
+              quotes.forEach { q ->
+                val tok = q.symbolToken.trim()
+                if (tok.isNotBlank() && q.ltp > 0.0) {
+                  persistQuoteToDb(
+                    token = tok,
+                    exchangeSegment = q.exchange.ifBlank {
+                      chunk.firstOrNull { it.token == tok }?.exch_seg ?: "NSE"
+                    },
+                    ltp = q.ltp,
+                    netChange = q.netChange,
+                    changePct = q.percentChange,
+                    openInterest = q.opnInterest,
+                    volume = q.tradeVolume,
+                    dayOpen = q.open,
+                    dayHigh = q.high,
+                    dayLow = q.low,
+                    prevClose = q.close,
+                  )
+                  updatedCount++
+                }
+              }
+            }
+          }
+        } catch (_: Throwable) {
+          // Non-fatal: continue with remaining chunks
+        }
+      }
+      updatedCount
+    }
+
+  suspend fun refreshQuotesBatchForFeed(batchIndex: Int): Int =
+    withContext(Dispatchers.IO) {
+      val s = database.appSettingsQueries.getSettings().executeAsOneOrNull()
+        ?: return@withContext 0
+      if (s.jwt_token.isBlank() || s.api_key.isBlank()) return@withContext 0
+
+      val watchlist =
+        database.watchlistQueries.getAllWatchlistItems().executeAsList()
+          .filter { !isPlaceholderToken(it.token) }
+      if (watchlist.isEmpty()) return@withContext 0
+
+      val batchSize = 50
+      val start = ((batchIndex.coerceAtLeast(0)) * batchSize) % watchlist.size
+      val batch =
+        if (start + batchSize <= watchlist.size) watchlist.subList(start, start + batchSize)
+        else watchlist.subList(start, watchlist.size) + watchlist.subList(0, (start + batchSize) % watchlist.size)
+
+      val grouped =
+        batch.groupBy { it.exch_seg.uppercase() }.mapValues { (_, list) -> list.map { it.token } }
+      val fetched =
+        try {
+          smartApiAdapter.fetchMarketQuote(
+            apiKey = s.api_key,
+            jwtToken = s.jwt_token,
+            mode = "FULL",
+            exchangeTokens = grouped,
+            refreshToken = s.refresh_token,
+          ).getOrNull().orEmpty()
+        } catch (_: Throwable) {
+          emptyList()
+        }
+      if (fetched.isNotEmpty()) {
+        database.transaction {
+          fetched.forEach { q ->
+            val tok = q.symbolToken.trim()
+            if (tok.isNotBlank() && q.ltp > 0.0) {
+              persistQuoteToDb(
+                token = tok,
+                exchangeSegment = q.exchange.ifBlank {
+                  batch.firstOrNull { it.token == tok }?.exch_seg ?: "NSE"
+                },
+                ltp = q.ltp,
+                netChange = q.netChange,
+                changePct = q.percentChange,
+                openInterest = q.opnInterest,
+                volume = q.tradeVolume,
+                dayOpen = q.open,
+                dayHigh = q.high,
+                dayLow = q.low,
+                prevClose = q.close,
+              )
+            }
+          }
+        }
+      }
+      fetched.size
+    }
+
+  fun getUniverseCoverageCounts(): UniverseCoverageCounts {
+    val allWatchlist = database.watchlistQueries.getAllWatchlistItems().executeAsList()
+    val equities = database.instrumentsQueries.getEquitiesFromMaster().executeAsList()
+    val nifty500Count =
+      equities
+        .filter { !isPlaceholderToken(it.token) && MarketUniverseCatalog.isNifty500Symbol(it.symbol) }
+        .distinctBy { it.symbol.removeSuffix("-EQ").uppercase() }
+        .size
+        .takeIf { it > 0 }
+        ?: allWatchlist.count { it.category == WatchlistCategory.NSE500.name && !isPlaceholderToken(it.token) }
+    val derivatives = database.instrumentsQueries.getDerivativesFromMaster().executeAsList()
+    val futuresCount = derivatives.count { it.instrument_type.startsWith("FUT", ignoreCase = true) }
+    val optionsCount = derivatives.count { it.instrument_type.startsWith("OPT", ignoreCase = true) }
+    val indicesCount =
+      database.instrumentsQueries.getIndicesFromMaster().executeAsList().size
+        .takeIf { it > 0 }
+        ?: MarketUniverseCatalog.INDICES.size
+    val commoditiesCount = derivatives.count { it.exch_seg.equals("MCX", ignoreCase = true) }
+    val liveQuotesCount = database.instrumentQuotesQueries.countInstrumentQuotes().executeAsOne()
+    val totalMaster = database.instrumentsQueries.countInstruments().executeAsOne()
+    return UniverseCoverageCounts(
+      nifty500StocksCount = nifty500Count.toLong(),
+      futuresCount = futuresCount.toLong(),
+      optionsCount = optionsCount.toLong(),
+      indicesCount = indicesCount.toLong(),
+      commoditiesCount = commoditiesCount.toLong(),
+      liveQuotesCount = liveQuotesCount,
+      totalMasterCount = totalMaster,
+    )
+  }
+
+  fun observeUniverseCoverageCounts(): Flow<UniverseCoverageCounts> {
+    val instFlow = database.instrumentsQueries.countInstruments().asFlow().mapToOne(Dispatchers.Default)
+    val watchFlow = database.watchlistQueries.countWatchlistItems().asFlow().mapToOne(Dispatchers.Default)
+    val quotesFlow = database.instrumentQuotesQueries.countInstrumentQuotes().asFlow().mapToOne(Dispatchers.Default)
+    return combine(instFlow, watchFlow, quotesFlow) { _, _, _ ->
+      getUniverseCoverageCounts()
+    }
+  }
+
+  fun buildLiveOptionChain(
+    underlyingSymbol: String,
+    spotPriceOverride: Double? = null,
+  ): OptionChainState {
+    val root = underlyingSymbol.uppercase().trim().removeSuffix("-EQ").substringBefore(" ")
+    val exchHint = if (root == "SENSEX" || root == "BANKEX") "BFO" else "NFO"
+    val directContracts =
+      try {
+        database.instrumentsQueries.getOptionChainContracts(root, exchHint).executeAsList()
+      } catch (_: Exception) {
+        emptyList()
+      }
+    val contracts =
+      (if (directContracts.isNotEmpty()) directContracts
+      else database.instrumentsQueries.getDerivativesFromMaster().executeAsList())
+        .map { row ->
+          InstrumentItem(
+            token = row.token,
+            symbol = row.symbol,
+            name = row.name,
+            expiry = row.expiry,
+            strike = row.strike,
+            lotSize = row.lot_size,
+            instrumentType = row.instrument_type,
+            exchangeSegment = row.exch_seg,
+            tickSize = row.tick_size,
+          )
+        }
+
+    val quotesMap =
+      database.instrumentQuotesQueries.getAllInstrumentQuotes().executeAsList()
+        .associate { row ->
+          row.token to
+            InstrumentQuoteRecord(
+              token = row.token,
+              exchangeSegment = row.exch_seg,
+              ltp = row.ltp,
+              netChange = row.net_change,
+              changePct = row.change_pct,
+              openInterest = row.open_interest,
+              volume = row.volume,
+              dayOpen = row.day_open,
+              dayHigh = row.day_high,
+              dayLow = row.day_low,
+              prevClose = row.prev_close,
+              updatedAt = row.updated_at,
+            )
+        }
+
+    val spotToken =
+      MarketUniverseCatalog.INDICES.firstOrNull { it.symbol.equals(root, ignoreCase = true) }?.token
+        ?: database.watchlistQueries.getAllWatchlistItems().executeAsList()
+          .firstOrNull { it.symbol.equals(root, ignoreCase = true) }?.token
+    val dbSpot = spotToken?.let { tok ->
+      quotesMap[tok]?.ltp?.takeIf { it > 0.0 }
+        ?: database.historicalCandlesQueries.getCandlesForToken(tok, "5m", 1L).executeAsList().lastOrNull()?.close
+    }
+    val resolvedSpot =
+      (spotPriceOverride?.takeIf { it > 0.0 })
+        ?: dbSpot
+        ?: when (root) {
+          "BANKNIFTY" -> 52000.0
+          "SENSEX" -> 80000.0
+          else -> 24500.0
+        }
+
+    return OptionsDerivativesAnalyzer.buildOptionChain(
+      underlyingSymbol = root,
+      spotPrice = resolvedSpot,
+      availableDerivatives = contracts,
+      liveQuotesByToken = quotesMap,
+      exchangeSegmentHint = exchHint,
+    )
+  }
 
   /**
    * Cyclical 2-Stage Strategy Screener:
@@ -1562,6 +2070,13 @@ class TerminalRepository(
           val maxLen = maxOf(c5m.size, c15m.size, c1h.size, c1d.size)
           if (maxLen < 12) return@mapNotNull null
 
+          val primaryCandles = if (c5m.size >= 12) c5m else c15m
+          val primaryTfMs = if (c5m.size >= 12) 300_000L else 900_000L
+          val deltas =
+            tickCvdMutex.withLock {
+              tickCvdEngine.deltaForCandles(item.token, primaryCandles, primaryTfMs)
+            }
+
           ScreenerCandidateInput(
             item = item,
             candles5m = c5m,
@@ -1569,6 +2084,7 @@ class TerminalRepository(
             candles1h = c1h,
             candles1d = c1d,
             livePrice = item.lastPrice.takeIf { it > 0.0 },
+            realTickDeltas = deltas,
           )
         }
 
@@ -1736,8 +2252,9 @@ class TerminalRepository(
         )
 
         var totalInstruments = database.instrumentsQueries.countInstruments().executeAsOne()
-        if (totalInstruments == 0L || forceRefreshInstruments) {
-          onProgress("Downloading OpenAPIScripMaster.json (NSE, BSE, NFO, MCX)...")
+        val optStkCount = database.instrumentsQueries.countOptStk().executeAsOne()
+        if (totalInstruments == 0L || forceRefreshInstruments || (totalInstruments > 10L && optStkCount == 0L)) {
+          onProgress("Downloading OpenAPIScripMaster.json (NIFTY 500, Indices, F&O Futures/Options, MCX)...")
           val instrumentResult = smartApiAdapter.fetchInstrumentMaster()
           val instrumentList = instrumentResult.getOrNull()
           if (instrumentList != null && instrumentList.isNotEmpty()) {
@@ -1748,12 +2265,14 @@ class TerminalRepository(
               }
               instrumentList.forEach { dto ->
                 if (dto.token.isNotBlank() && dto.symbol.isNotBlank() && dto.exch_seg.isNotBlank()) {
+                  val rawStrike = dto.strike.toDoubleOrNull() ?: -1.0
+                  val normalizedStrike = OptionsDerivativesAnalyzer.normalizeStrike(rawStrike, dto.symbol)
                   database.instrumentsQueries.upsertInstrument(
                     token = dto.token,
                     symbol = dto.symbol,
                     name = dto.name,
                     expiry = dto.expiry,
-                    strike = dto.strike.toDoubleOrNull() ?: -1.0,
+                    strike = normalizedStrike,
                     lot_size = dto.lotsize.toLongOrNull() ?: 1L,
                     instrument_type = dto.instrumenttype,
                     exch_seg = dto.exch_seg,
@@ -1764,13 +2283,13 @@ class TerminalRepository(
             }
             reconcileWatchlistTokensFromMaster()
             totalInstruments = database.instrumentsQueries.countInstruments().executeAsOne()
-          } else if (totalInstruments == 0L) {
-            seedFallbackBenchmarkInstruments()
-            totalInstruments = database.instrumentsQueries.countInstruments().executeAsOne()
           }
         } else {
           reconcileWatchlistTokensFromMaster()
         }
+
+        // Immediately hydrate SQLite instrument_quotes & watchlist_items with real quotes for NIFTY 500, Option Chain, Futures & MCX
+        syncUniverseQuotesToDatabase(maxTokens = 350, onProgress = onProgress)
 
         val candleCount =
           fetchAndPersistHistoricalCandlesInternal(
@@ -1957,19 +2476,21 @@ class TerminalRepository(
     return Result.success(candles.size)
   }
 
+  private fun computeBucketIntervalMs(timeframe: String): Long =
+    when (timeframe.lowercase()) {
+      "1m" -> 60_000L
+      "3m" -> 180_000L
+      "5m" -> 300_000L
+      "10m" -> 600_000L
+      "15m" -> 900_000L
+      "30m" -> 1_800_000L
+      "1h" -> 3_600_000L
+      "1d" -> 86_400_000L
+      else -> 300_000L
+    }
+
   private fun computeCandleBucketMs(timestampMs: Long, timeframe: String): Long {
-    val intervalMs =
-      when (timeframe.lowercase()) {
-        "1m" -> 60_000L
-        "3m" -> 180_000L
-        "5m" -> 300_000L
-        "10m" -> 600_000L
-        "15m" -> 900_000L
-        "30m" -> 1_800_000L
-        "1h" -> 3_600_000L
-        "1d" -> 86_400_000L
-        else -> 300_000L
-      }
+    val intervalMs = computeBucketIntervalMs(timeframe)
     return (timestampMs / intervalMs) * intervalMs
   }
 

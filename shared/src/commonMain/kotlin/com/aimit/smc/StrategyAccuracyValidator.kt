@@ -18,6 +18,10 @@ object StrategyAccuracyValidator {
     timeframe: String,
     candles: List<CandlePoint>,
     orchestrator: AiOrchestrator,
+    exchangeSegment: String = "NSE",
+    realTickDeltas: List<Double?>? = null,
+    htf15mCandles: List<CandlePoint>? = null,
+    detectorResult: BigMoveDetectorEngine.EvaluationResult? = null,
   ): BacktestAccuracyReport {
     if (candles.size < 32) {
       return BacktestAccuracyReport(
@@ -26,118 +30,83 @@ object StrategyAccuracyValidator {
         losses = 0,
         historicalWinRatePct = 0,
         profitFactor = 0.0,
-        avgRiskReward = 2.0,
+        avgRiskReward = 3.0,
         verdictHeadline = "INSUFFICIENT HISTORY (${candles.size}/32 bars)",
         honestyNote =
-          "Need >= 32 candles to backtest past trade outcomes. Live confidence is capped until verified.",
+          "Need >= 32 closed candles to run causal Big-Move backtest audit. Live signals require full sweep + CHoCH + OB retest.",
       )
     }
 
-    var wins = 0
-    var losses = 0
-    var grossWinR = 0.0
-    var grossLossR = 0.0
-    var totalRr = 0.0
-
-    val step = max(2, candles.size / 18)
-    var idx = 22
-    while (idx < candles.size - 5) {
-      val slice = candles.subList(0, idx + 1)
-      val eval =
-        orchestrator.evaluateSingleTimeframe(
-          token = token,
-          symbol = symbol,
+    val eval =
+      detectorResult
+        ?: BigMoveDetectorEngine.evaluate(
+          candles = candles,
+          params = BigMoveDetectorEngine.DetectorParams.forMarket(exchangeSegment, timeframe),
+          realTickDeltas = realTickDeltas,
+          externalHtf15mCandles = htf15mCandles,
           timeframe = timeframe,
-          candles = slice,
-          latestTick = null,
-          previousOpenInterest = 0L,
         )
-      val sig = eval.researchSignal
-      val sl = sig.stopLoss
-      val tp = sig.targetPrice
 
-      if (sig.action != ResearchSignalAction.WAIT && sl != null && tp != null && sig.entryPrice > 0.0) {
-        val futureBars = candles.subList(idx + 1, minOf(candles.size, idx + 14))
-        var resolved = false
-        for (bar in futureBars) {
-          if (sig.action == ResearchSignalAction.BUY) {
-            if (bar.low <= sl) {
-              losses++
-              grossLossR += 1.0
-              resolved = true
-              break
-            } else if (bar.high >= tp) {
-              val rr = ((tp - sig.entryPrice) / (sig.entryPrice - sl).coerceAtLeast(0.01)).coerceIn(1.0, 4.0)
-              wins++
-              grossWinR += rr
-              totalRr += rr
-              resolved = true
-              break
-            }
-          } else {
-            if (bar.high >= sl) {
-              losses++
-              grossLossR += 1.0
-              resolved = true
-              break
-            } else if (bar.low <= tp) {
-              val rr = ((sig.entryPrice - tp) / (sl - sig.entryPrice).coerceAtLeast(0.01)).coerceIn(1.0, 4.0)
-              wins++
-              grossWinR += rr
-              totalRr += rr
-              resolved = true
-              break
-            }
-          }
-        }
-        if (resolved) {
-          idx += max(step, 3)
-          continue
-        }
-      }
-      idx += step
-    }
-
-    val resolvedTrades = wins + losses
-    if (resolvedTrades == 0) {
+    val trades = eval.trades
+    if (trades.isEmpty()) {
       return BacktestAccuracyReport(
         resolvedTrades = 0,
         wins = 0,
         losses = 0,
         historicalWinRatePct = 0,
         profitFactor = 0.0,
-        avgRiskReward = 2.0,
-        verdictHeadline = "NO RESOLVED SETUPS IN WINDOW",
+        avgRiskReward = 3.0,
+        verdictHeadline = "SELECTIVE (0 RESOLVED TRADES)",
         honestyNote =
-          "Strategy stayed selective (WAIT) or setups did not hit SL/TP inside test window. Verify with higher history.",
+          "Causal Big-Move detector stayed selective over ${candles.size} bars (0 full Sweep→CHoCH→FVG→OB-Retest entries closed).",
       )
     }
 
-    val winRatePct = ((wins.toDouble() / resolvedTrades.toDouble()) * 100.0).roundToInt().coerceIn(0, 100)
+    var wins = 0
+    var losses = 0
+    var breakevens = 0
+    var grossWinR = 0.0
+    var grossLossR = 0.0
+    var totalWinRr = 0.0
+
+    trades.forEach { t ->
+      when {
+        t.result == "SL" || t.rMultiple < 0.0 -> {
+          losses++
+          grossLossR += kotlin.math.abs(t.rMultiple).coerceAtLeast(0.01)
+        }
+        t.result == "BE" || t.rMultiple == 0.0 -> {
+          breakevens++
+        }
+        else -> {
+          wins++
+          grossWinR += t.rMultiple
+          totalWinRr += t.rMultiple
+        }
+      }
+    }
+
+    val resolvedTrades = trades.size
+    val winRatePct =
+      ((wins.toDouble() / resolvedTrades.toDouble()) * 100.0).roundToInt().coerceIn(0, 100)
     val profitFactor =
       if (grossLossR > 0.0) ((grossWinR / grossLossR) * 100.0).roundToInt() / 100.0
       else if (wins > 0) 3.5 else 0.0
-    val avgRr = if (wins > 0) ((totalRr / wins) * 100.0).roundToInt() / 100.0 else 2.0
+    val avgRr = if (wins > 0) ((totalWinRr / wins) * 100.0).roundToInt() / 100.0 else 3.0
 
     val verdict =
       when {
-        resolvedTrades >= 4 && winRatePct >= 65 && profitFactor >= 1.5 ->
-          "VERIFIED HIGH PROBABILITY (${winRatePct}% Win, PF $profitFactor)"
-        resolvedTrades >= 3 && winRatePct >= 45 && profitFactor >= 1.2 ->
-          "MODERATE POSITIVE EXPECTANCY (${winRatePct}% Win, PF $profitFactor)"
+        resolvedTrades >= 2 && winRatePct >= 60 && profitFactor >= 1.5 ->
+          "VERIFIED EDGE (${winRatePct}% Win, PF $profitFactor)"
+        resolvedTrades >= 1 && (profitFactor >= 1.2 || wins > losses) ->
+          "POSITIVE EXPECTANCY (${winRatePct}% Win, PF $profitFactor)"
         else ->
           "LOW / CHOPPY ACCURACY (${winRatePct}% Win, PF $profitFactor) — CAUTION"
       }
 
+    val beNote = if (breakevens > 0) ", $breakevens BE" else ""
     val note =
-      when {
-        winRatePct >= 80 ->
-          "Walk-forward audit confirmed $wins/$resolvedTrades wins ($winRatePct% @ 1:$avgRr R:R). Real 80%+ sample verified on current regime; continue strict SL discipline."
-        winRatePct >= 55 ->
-          "Honest audit: Real backtest hit rate is $winRatePct% ($wins/$resolvedTrades trades, PF $profitFactor). Prior 80%+ badge measured vote consensus only—at 1:$avgRr R:R, $winRatePct% is strongly profitable."
-        else ->
-          "Honest audit: Historical accuracy is $winRatePct% ($wins/$resolvedTrades trades). Avoid oversized risk; wait for cleaner 5m+15m MTF alignment."
-      }
+      "Causal 1:3 Big-Move audit across ${candles.size} bars: $wins W / $losses L$beNote ($resolvedTrades closed, avg ${avgRr}R, PF $profitFactor)."
 
     return BacktestAccuracyReport(
       resolvedTrades = resolvedTrades,

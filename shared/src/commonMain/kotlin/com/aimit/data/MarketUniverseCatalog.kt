@@ -184,47 +184,52 @@ object MarketUniverseCatalog {
       .distinct()
       .take(500)
 
-  val FUTURES_CONTRACTS: List<SeedInstrumentSpec> =
+  val TOP_500_SET: Set<String> by lazy {
+    TOP_500_NSE_SYMBOLS.map { it.uppercase() }.toSet()
+  }
+
+  val COMMODITY_ROOTS: Set<String> =
+    setOf("GOLD", "GOLDM", "SILVER", "SILVERM", "CRUDEOIL", "CRUDEOILM", "NATURALGAS", "COPPER", "ZINC", "ALUMINIUM", "LEAD")
+
+  val OPTION_CHAIN_UNDERLYINGS: List<Pair<String, String>> =
     listOf(
-      SeedInstrumentSpec("NFO_NIFTY_FUT", "NIFTY FUT", "NIFTY Nearest Expiry Future", "NFO", WatchlistCategory.FUTURES, isPinned = true, lotSize = 25L),
-      SeedInstrumentSpec("NFO_BANKNIFTY_FUT", "BANKNIFTY FUT", "BANKNIFTY Nearest Expiry Future", "NFO", WatchlistCategory.FUTURES, isPinned = true, lotSize = 15L),
-      SeedInstrumentSpec("NFO_FINNIFTY_FUT", "FINNIFTY FUT", "FINNIFTY Nearest Expiry Future", "NFO", WatchlistCategory.FUTURES, isPinned = false, lotSize = 25L),
-      SeedInstrumentSpec("NFO_MIDCPNIFTY_FUT", "MIDCPNIFTY FUT", "MIDCPNIFTY Nearest Expiry Future", "NFO", WatchlistCategory.FUTURES, isPinned = false, lotSize = 50L),
-      SeedInstrumentSpec("BFO_SENSEX_FUT", "SENSEX FUT", "BSE SENSEX Nearest Expiry Future", "BFO", WatchlistCategory.FUTURES, isPinned = false, lotSize = 10L),
-      SeedInstrumentSpec("NFO_RELIANCE_FUT", "RELIANCE FUT", "RELIANCE F&O Future", "NFO", WatchlistCategory.FUTURES, isPinned = false, lotSize = 250L),
-      SeedInstrumentSpec("NFO_HDFCBANK_FUT", "HDFCBANK FUT", "HDFCBANK F&O Future", "NFO", WatchlistCategory.FUTURES, isPinned = false, lotSize = 550L),
-      SeedInstrumentSpec("NFO_TCS_FUT", "TCS FUT", "TCS F&O Future", "NFO", WatchlistCategory.FUTURES, isPinned = false, lotSize = 175L),
-      SeedInstrumentSpec("NFO_ICICIBANK_FUT", "ICICIBANK FUT", "ICICIBANK F&O Future", "NFO", WatchlistCategory.FUTURES, isPinned = false, lotSize = 700L),
-      SeedInstrumentSpec("NFO_SBIN_FUT", "SBIN FUT", "SBIN F&O Future", "NFO", WatchlistCategory.FUTURES, isPinned = false, lotSize = 750L),
+      "NIFTY" to "NFO",
+      "BANKNIFTY" to "NFO",
+      "SENSEX" to "BFO",
     )
 
-  val OPTIONS_SEED_CONTRACTS: List<SeedInstrumentSpec> =
-    listOf(
-      SeedInstrumentSpec("NFO_NIFTY_ATM_CE", "NIFTY 24500 CE", "NIFTY Weekly Call Option", "NFO", WatchlistCategory.OPTIONS, isPinned = true, lotSize = 25L),
-      SeedInstrumentSpec("NFO_NIFTY_ATM_PE", "NIFTY 24500 PE", "NIFTY Weekly Put Option", "NFO", WatchlistCategory.OPTIONS, isPinned = true, lotSize = 25L),
-      SeedInstrumentSpec("NFO_BANKNIFTY_ATM_CE", "BANKNIFTY 52400 CE", "BANKNIFTY Weekly Call Option", "NFO", WatchlistCategory.OPTIONS, isPinned = true, lotSize = 15L),
-      SeedInstrumentSpec("NFO_BANKNIFTY_ATM_PE", "BANKNIFTY 52400 PE", "BANKNIFTY Weekly Put Option", "NFO", WatchlistCategory.OPTIONS, isPinned = true, lotSize = 15L),
-      SeedInstrumentSpec("BFO_SENSEX_ATM_CE", "SENSEX 80500 CE", "SENSEX Weekly Call Option", "BFO", WatchlistCategory.OPTIONS, isPinned = false, lotSize = 10L),
-      SeedInstrumentSpec("BFO_SENSEX_ATM_PE", "SENSEX 80500 PE", "SENSEX Weekly Put Option", "BFO", WatchlistCategory.OPTIONS, isPinned = false, lotSize = 10L),
-    )
-
-  val DERIVATIVE_FO_CONTRACTS: List<SeedInstrumentSpec> = FUTURES_CONTRACTS
-
+  /**
+   * Startup default watchlist: ONLY verified real Angel One benchmark indices.
+   * All NIFTY 500 stocks, NIFTY/BANKNIFTY/SENSEX Option Chains, and ALL F&O Stocks/Index
+   * Futures & Options are populated with authentic broker tokens on Angel One SmartAPI connect.
+   */
   val ALL_SEED_INSTRUMENTS: List<SeedInstrumentSpec> by lazy {
-    val equities =
-      TOP_500_NSE_SYMBOLS.mapIndexed { idx, sym ->
-        val token = KNOWN_NSE_TOKENS[sym] ?: "NSE500_${idx + 1}_$sym"
-        SeedInstrumentSpec(
-          token = token,
-          symbol = sym,
-          name = "$sym NSE Equity",
-          exchangeSegment = "NSE",
-          category = WatchlistCategory.NSE500,
-          isPinned = idx < 15,
-          lotSize = 1L,
-          tickSize = 0.05,
+    buildList {
+      addAll(INDICES)
+      addAll(COMMODITIES)
+      TOP_500_NSE_SYMBOLS.forEach { symbol ->
+        val known = knownTokenForEquity(symbol) ?: "EQ_${symbol}"
+        add(
+          SeedInstrumentSpec(
+            token = known,
+            symbol = "$symbol-EQ",
+            name = symbol,
+            exchangeSegment = "NSE",
+            category = WatchlistCategory.NSE500,
+            isPinned = symbol in setOf("RELIANCE", "TCS", "HDFCBANK", "INFY", "ICICIBANK"),
+            lotSize = 1L,
+            tickSize = 0.05,
+          )
         )
       }
-    INDICES + COMMODITIES + FUTURES_CONTRACTS + OPTIONS_SEED_CONTRACTS + equities
+    }
   }
+
+  fun isNifty500Symbol(symbol: String): Boolean {
+    val clean = symbol.trim().uppercase().removeSuffix("-EQ")
+    return clean in TOP_500_SET
+  }
+
+  fun knownTokenForEquity(symbol: String): String? =
+    KNOWN_NSE_TOKENS[symbol.trim().uppercase().removeSuffix("-EQ")]
 }

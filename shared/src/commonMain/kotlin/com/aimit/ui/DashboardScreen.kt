@@ -31,8 +31,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.CandlestickChart
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Key
+import androidx.compose.material.icons.outlined.Layers
 import androidx.compose.material.icons.outlined.NotificationsActive
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Shield
@@ -77,18 +79,21 @@ import com.aimit.domain.model.AppSettingsState
 import com.aimit.domain.model.DashboardUiState
 import com.aimit.domain.model.FeedStatus
 import com.aimit.domain.model.InstrumentItem
+import com.aimit.domain.model.InstrumentPickerCategory
 import com.aimit.domain.model.PriceAlertItem
 import com.aimit.domain.model.ResearchSignalAction
 import com.aimit.domain.model.TerminalModule
 import com.aimit.domain.model.TerminalTab
 import com.aimit.domain.model.TradeSide
 import com.aimit.domain.model.TradingMode
+import com.aimit.domain.model.UniverseCoverageCounts
 import com.aimit.smc.SmcZoneType
 import com.aimit.ui.components.AgentProcessPipelineCard
 import com.aimit.ui.components.AiTradePromptBanner
 import com.aimit.ui.components.ChartCanvasCard
 import com.aimit.ui.components.IndexMarqueeTicker
 import com.aimit.ui.components.ModuleGrid
+import com.aimit.ui.components.OptionChainDialog
 import com.aimit.ui.components.ResearchResultCard
 import com.aimit.ui.components.SmcZonesCard
 import com.aimit.ui.components.TickDepthCard
@@ -148,6 +153,12 @@ fun DashboardScreen(
             quotes = uiState.marqueeQuotes,
             onQuoteClick = viewModel::selectMarqueeQuote,
             onRefreshClick = viewModel::refreshMarqueeQuotes,
+          )
+
+          UniverseOptionBar(
+            counts = uiState.universeCounts,
+            onOpenOptionChain = { viewModel.openOptionChain() },
+            onOpenUniverse = { viewModel.openInstrumentPicker(InstrumentPickerCategory.ALL) },
           )
 
           AnimatedVisibility(visible = uiState.latestTriggeredAlertBanner != null) {
@@ -539,12 +550,38 @@ fun DashboardScreen(
   if (uiState.showInstrumentPickerDialog) {
     InstrumentPickerDialog(
       query = uiState.instrumentQuery,
+      selectedCategory = uiState.instrumentPickerCategory,
       results = uiState.searchResults,
       totalInstrumentsInDb = uiState.metrics.instrumentsCount,
+      universeCounts = uiState.universeCounts,
+      onCategoryChange = viewModel::onInstrumentPickerCategorySelected,
       onQueryChange = viewModel::onInstrumentQueryChanged,
       onSelectInstrument = viewModel::selectInstrument,
       onSyncInstruments = { viewModel.syncMarketData(forceRefreshInstruments = true) },
       onDismiss = viewModel::dismissInstrumentPicker,
+    )
+  }
+
+  if (uiState.showOptionChainModal) {
+    OptionChainDialog(
+      chainState = uiState.optionChain,
+      selectedUnderlying = uiState.selectedOptionChainRoot,
+      onSelectUnderlying = viewModel::selectOptionChainUnderlying,
+      onRefreshChain = viewModel::refreshDashboardOptionChain,
+      onSelectOptionTrade = { token, symbol, side, price, strike, right ->
+        viewModel.dismissOptionChainModal()
+        viewModel.openOrderWindowWithDraft(
+          symbol = symbol,
+          token = token,
+          exchangeSegment = if (symbol.contains("SENSEX") || symbol.contains("BSE")) "BFO" else "NFO",
+          side = side,
+          entryPrice = price,
+          stopLoss = if (side == TradeSide.BUY) (price * 0.7) else (price * 1.3),
+          targetPrice = if (side == TradeSide.BUY) (price * 1.6) else (price * 0.4),
+          sourceLabel = "Option Chain ($right ${strike.toInt()})",
+        )
+      },
+      onDismiss = viewModel::dismissOptionChainModal,
     )
   }
 
@@ -1176,8 +1213,11 @@ private fun AngelOneCredentialsDialog(
 @Composable
 private fun InstrumentPickerDialog(
   query: String,
+  selectedCategory: InstrumentPickerCategory,
   results: List<InstrumentItem>,
   totalInstrumentsInDb: Long,
+  universeCounts: UniverseCoverageCounts,
+  onCategoryChange: (InstrumentPickerCategory) -> Unit,
   onQueryChange: (String) -> Unit,
   onSelectInstrument: (InstrumentItem) -> Unit,
   onSyncInstruments: () -> Unit,
@@ -1187,16 +1227,72 @@ private fun InstrumentPickerDialog(
 
   AlertDialog(
     onDismissRequest = onDismiss,
+    modifier = Modifier.fillMaxWidth().testTag("instrument_picker_dialog"),
     containerColor = AimitColors.TerminalSurfaceElevated,
     title = {
-      Text(
-        text = "Instruments & Watchlist (${results.size})",
-        style = MaterialTheme.typography.titleMedium,
-        color = AimitColors.TextPrimary,
-      )
+      Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.SpaceBetween,
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          Text(
+            text = "Instrument Master & Universe (${results.size})",
+            style = MaterialTheme.typography.titleMedium,
+            color = AimitColors.TextPrimary,
+            fontWeight = FontWeight.Bold,
+          )
+          IconButton(onClick = onDismiss) {
+            Icon(Icons.Outlined.Close, contentDescription = "Close", tint = AimitColors.TextMuted)
+          }
+        }
+        Text(
+          text = "N500: ${universeCounts.nifty500StocksCount} • F&O: ${universeCounts.futuresCount + universeCounts.optionsCount} • MCX: ${universeCounts.commoditiesCount} • Quotes: ${universeCounts.liveQuotesCount}",
+          fontFamily = monoFont,
+          fontSize = 10.sp,
+          color = AimitColors.CyanAccent,
+        )
+      }
     },
     text = {
       Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        // Category Filter Chips
+        Row(
+          modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState()),
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          InstrumentPickerCategory.entries.forEach { cat ->
+            val isSelected = cat == selectedCategory
+            Box(
+              modifier = Modifier
+                .clip(RoundedCornerShape(6.dp))
+                .background(
+                  if (isSelected) AimitColors.CyanAccent.copy(alpha = 0.2f)
+                  else AimitColors.ObsidianVoid
+                )
+                .border(
+                  1.dp,
+                  if (isSelected) AimitColors.CyanAccent else AimitColors.TerminalBorder,
+                  RoundedCornerShape(6.dp)
+                )
+                .clickable { onCategoryChange(cat) }
+                .padding(horizontal = 8.dp, vertical = 4.dp)
+                .testTag("instrument_category_${cat.name.lowercase()}")
+            ) {
+              Text(
+                text = cat.label,
+                fontFamily = monoFont,
+                fontSize = 10.sp,
+                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                color = if (isSelected) AimitColors.CyanAccent else AimitColors.TextSecondary,
+              )
+            }
+          }
+        }
+
         OutlinedTextField(
           value = query,
           onValueChange = onQueryChange,
@@ -1228,14 +1324,15 @@ private fun InstrumentPickerDialog(
             Text(
               text =
                 if (totalInstrumentsInDb == 0L)
-                  "No matching symbols in Watchlist. Sync Angel One to load full Instrument Master."
-                else "No matching instruments in SQLDelight.",
+                  "No matching symbols. Connect Angel One to download full NIFTY 500 & F&O master."
+                else "No matching instruments found in selected category (${selectedCategory.label}).",
               style = MaterialTheme.typography.bodySmall,
               color = AimitColors.TextSecondary,
+              textAlign = TextAlign.Center,
             )
             if (totalInstrumentsInDb == 0L) {
               OutlinedButton(onClick = onSyncInstruments) {
-                Text("Download Master", color = AimitColors.CyanAccent)
+                Text("Download Master (N500+F&O)", color = AimitColors.CyanAccent)
               }
             }
           }
@@ -1259,7 +1356,7 @@ private fun InstrumentPickerDialog(
                     overflow = TextOverflow.Ellipsis,
                   )
                   Text(
-                    text = "${item.name} • Lot ${item.lotSize}",
+                    text = "${item.name} • Lot ${item.lotSize}" + if (item.strike > 0) " • Stk ${item.strike.toInt()}" else "",
                     style = MaterialTheme.typography.bodySmall,
                     color = AimitColors.TextMuted,
                     maxLines = 1,
@@ -1295,6 +1392,101 @@ private fun InstrumentPickerDialog(
       }
     },
   )
+}
+
+@Composable
+private fun UniverseOptionBar(
+  counts: UniverseCoverageCounts,
+  onOpenOptionChain: () -> Unit,
+  onOpenUniverse: () -> Unit,
+) {
+  val monoFont = LocalMonoFontFamily.current
+
+  Surface(
+    modifier = Modifier.fillMaxWidth().testTag("universe_option_bar"),
+    shape = RoundedCornerShape(10.dp),
+    color = AimitColors.TerminalSurface,
+    border = BorderStroke(1.dp, AimitColors.TerminalBorder),
+  ) {
+    Row(
+      modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
+      horizontalArrangement = Arrangement.SpaceBetween,
+      verticalAlignment = Alignment.CenterVertically,
+    ) {
+      Row(
+        modifier = Modifier
+          .weight(1f)
+          .clip(RoundedCornerShape(6.dp))
+          .clickable(onClick = onOpenUniverse)
+          .padding(vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+      ) {
+        Icon(
+          imageVector = Icons.Outlined.Layers,
+          contentDescription = "Synced Market Universe",
+          tint = AimitColors.CyanAccent,
+          modifier = Modifier.size(16.dp),
+        )
+        Column {
+          Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(
+              text = "UNIVERSE SYNC",
+              fontFamily = monoFont,
+              fontSize = 9.sp,
+              fontWeight = FontWeight.Bold,
+              color = AimitColors.CyanAccent,
+            )
+            Text(
+              text = "• ${counts.totalMasterCount} Instruments",
+              fontFamily = monoFont,
+              fontSize = 9.sp,
+              color = AimitColors.TextMuted,
+            )
+          }
+          Text(
+            text = "N500: ${counts.nifty500StocksCount} | F&O: ${counts.futuresCount + counts.optionsCount} | MCX: ${counts.commoditiesCount} | Quotes: ${counts.liveQuotesCount}",
+            fontFamily = monoFont,
+            fontSize = 10.sp,
+            fontWeight = FontWeight.Medium,
+            color = AimitColors.TextPrimary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+          )
+        }
+      }
+
+      Surface(
+        modifier = Modifier
+          .clip(RoundedCornerShape(8.dp))
+          .clickable(onClick = onOpenOptionChain)
+          .testTag("open_option_chain_button"),
+        shape = RoundedCornerShape(8.dp),
+        color = AimitColors.CyanAccent.copy(alpha = 0.16f),
+        border = BorderStroke(1.dp, AimitColors.CyanAccent.copy(alpha = 0.6f)),
+      ) {
+        Row(
+          modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+          Icon(
+            imageVector = Icons.Outlined.CandlestickChart,
+            contentDescription = "Live Option Chain",
+            tint = AimitColors.CyanAccent,
+            modifier = Modifier.size(15.dp),
+          )
+          Text(
+            text = "OPTION CHAIN",
+            fontFamily = monoFont,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Bold,
+            color = AimitColors.CyanAccent,
+          )
+        }
+      }
+    }
+  }
 }
 
 @Composable

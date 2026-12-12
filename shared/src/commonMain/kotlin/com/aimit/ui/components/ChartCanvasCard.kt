@@ -442,9 +442,41 @@ fun ChartCanvasCard(
                     }
                   }
 
-                // Draw active ResearchSignal Stop Loss & Target levels when BUY or SELL
-                if (latestSignal != null && latestSignal.action != ResearchSignalAction.WAIT) {
-                  latestSignal.stopLoss?.let { sl ->
+                // Draw Big-Move OB Retest Entry Zone + SL / TP1 / TP2 levels for ARMED & ENTRY states
+                val detState = latestSignal?.detectorState
+                val showPlanOverlay =
+                  (latestSignal != null && latestSignal.action != ResearchSignalAction.WAIT) ||
+                    (detState != null &&
+                      detState.stage in setOf(
+                        com.aimit.smc.DetectorStage.ARMED,
+                        com.aimit.smc.DetectorStage.ENTRY,
+                        com.aimit.smc.DetectorStage.TAKE_PROFIT_WARNING,
+                      ))
+                if (showPlanOverlay) {
+                  val zLo = detState?.entryZoneLow
+                  val zHi = detState?.entryZoneHigh
+                  if (zLo != null && zHi != null && zHi >= minPrice && zLo <= maxPrice) {
+                    val yTop =
+                      (candleAreaHeight - (((zHi - minPrice) / priceRange) * candleAreaHeight).toFloat())
+                        .coerceIn(0f, candleAreaHeight)
+                    val yBot =
+                      (candleAreaHeight - (((zLo - minPrice) / priceRange) * candleAreaHeight).toFloat())
+                        .coerceIn(0f, candleAreaHeight)
+                    val obColor =
+                      when (detState.direction) {
+                        ResearchSignalAction.BUY -> AimitColors.EmeraldBull
+                        ResearchSignalAction.SELL -> AimitColors.CrimsonBear
+                        else -> AimitColors.CyanAccent
+                      }
+                    drawRect(
+                      color = obColor.copy(alpha = 0.16f),
+                      topLeft = Offset(0f, min(yTop, yBot)),
+                      size = Size(w, max(abs(yBot - yTop), 3.dp.toPx())),
+                    )
+                  }
+
+                  val slPrice = latestSignal?.stopLoss ?: detState?.stopLoss
+                  slPrice?.let { sl ->
                     if (sl in minPrice..maxPrice) {
                       val ySl =
                         candleAreaHeight -
@@ -458,16 +490,34 @@ fun ChartCanvasCard(
                       )
                     }
                   }
-                  latestSignal.targetPrice?.let { tp ->
+
+                  val tp1Price = latestSignal?.slTargetPlan?.target1 ?: detState?.tp1
+                  tp1Price?.let { tp1 ->
+                    if (tp1 in minPrice..maxPrice) {
+                      val yTp1 =
+                        candleAreaHeight -
+                          (((tp1 - minPrice) / priceRange) * candleAreaHeight).toFloat()
+                      drawLine(
+                        color = AimitColors.CyanAccent.copy(alpha = 0.78f),
+                        start = Offset(0f, yTp1),
+                        end = Offset(w, yTp1),
+                        strokeWidth = 1.0.dp.toPx(),
+                        pathEffect = dashEffect,
+                      )
+                    }
+                  }
+
+                  val tp2Price = latestSignal?.targetPrice ?: detState?.tp2
+                  tp2Price?.let { tp ->
                     if (tp in minPrice..maxPrice) {
                       val yTp =
                         candleAreaHeight -
                           (((tp - minPrice) / priceRange) * candleAreaHeight).toFloat()
                       drawLine(
-                        color = AimitColors.EmeraldBull.copy(alpha = 0.85f),
+                        color = AimitColors.EmeraldBull.copy(alpha = 0.88f),
                         start = Offset(0f, yTp),
                         end = Offset(w, yTp),
-                        strokeWidth = 1.2.dp.toPx(),
+                        strokeWidth = 1.3.dp.toPx(),
                         pathEffect = dashEffect,
                       )
                     }

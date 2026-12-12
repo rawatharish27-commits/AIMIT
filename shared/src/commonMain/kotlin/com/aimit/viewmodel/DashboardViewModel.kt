@@ -12,6 +12,7 @@ import com.aimit.domain.model.DashboardUiState
 import com.aimit.domain.model.DatabaseMetrics
 import com.aimit.domain.model.FeedStatus
 import com.aimit.domain.model.InstrumentItem
+import com.aimit.domain.model.InstrumentPickerCategory
 import com.aimit.domain.model.LiveOrderWindowState
 import com.aimit.domain.model.LiveQuoteState
 import com.aimit.domain.model.MarqueeIndexQuote
@@ -41,6 +42,7 @@ import com.aimit.network.SmartApiOrderBookItem
 import com.aimit.network.SmartApiPlaceOrderRequest
 import com.aimit.network.WebSocketFeedEvent
 import com.aimit.smc.AgentResultItem
+import com.aimit.smc.DetectorStage
 import com.aimit.smc.ResearchSignal
 import com.aimit.smc.TechnicalIndicatorEngine
 import com.aimit.trading.PaperOrderOutcome
@@ -52,6 +54,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -59,6 +62,7 @@ import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -73,13 +77,31 @@ class DashboardViewModel(
 
   private var hasAttemptedStartupSync = false
   private var webSocketJob: Job? = null
+  private var quoteRefreshJob: Job? = null
   private var lastNotifUpdateMs: Long = 0L
+  private var lastChainRefreshMs: Long = 0L
 
   init {
     observeRateLimiter()
     observeTriggeredAlerts()
     observeWatchlistAndAlerts()
+    observeUniverseCoverage()
     initializeAndObserveDatabase()
+  }
+
+  private fun observeUniverseCoverage() {
+    scope.launch {
+      repository.observeUniverseCoverageCounts().collect { counts ->
+        val root = _uiState.value.selectedOptionChainRoot
+        val chain = repository.buildLiveOptionChain(root)
+        _uiState.update {
+          it.copy(
+            universeCounts = counts,
+            optionChain = chain,
+          )
+        }
+      }
+    }
   }
 
   private fun observeRateLimiter() {
@@ -123,7 +145,7 @@ class DashboardViewModel(
               )
             }
             .ifEmpty {
-              (MarketUniverseCatalog.INDICES + MarketUniverseCatalog.COMMODITIES).map {
+              MarketUniverseCatalog.INDICES.map {
                 MarqueeIndexQuote(
                   token = it.token,
                   symbol = it.symbol,
@@ -131,7 +153,7 @@ class DashboardViewModel(
                   ltp = 0.0,
                   change = 0.0,
                   changePct = 0.0,
-                  isCommodity = it.category == WatchlistCategory.COMMODITY,
+                  isCommodity = false,
                 )
               }
             }
@@ -203,10 +225,25 @@ class DashboardViewModel(
 
             val researchState =
               if (latestSignal != null) {
+                val det = latestSignal.detectorState
+                val stageHeadline =
+                  if (latestSignal.action != ResearchSignalAction.WAIT) {
+                    latestSignal.action.label
+                  } else {
+                    when {
+                      det == null -> latestSignal.action.label
+                      det.isDailyLocked -> "LOCKED"
+                      det.stage == DetectorStage.ARMED -> "ARMED OB"
+                      det.stage == DetectorStage.WATCH -> "WATCH"
+                      det.stage == DetectorStage.TRADE_CLOSED -> "CLOSED"
+                      det.stage == DetectorStage.NO_TRADE -> "NO TRADE"
+                      else -> latestSignal.action.label
+                    }
+                  }
                 ResearchResultState(
                   action = latestSignal.action,
                   confidencePct = latestSignal.confidencePct,
-                  headline = latestSignal.action.label,
+                  headline = stageHeadline,
                   summary = latestSignal.rationale,
                   regimeLabel = latestSignal.regime.label,
                   entryPrice = latestSignal.entryPrice,
@@ -216,6 +253,7 @@ class DashboardViewModel(
                   bearishScore = latestSignal.bearishScore,
                   activeAgentsCount = latestSignal.activeAgentsCount,
                   conflictSummary = latestSignal.conflictSummary,
+                  detectorState = det,
                 )
               } else {
                 val fallbackSummary =
@@ -317,6 +355,7 @@ class DashboardViewModel(
                 _uiState.update { it.copy(isWebSocketConnecting = false, errorMessage = null) }
                 repository.updateFeedStatus(FeedStatus.LIVE)
                 refreshMarqueeQuotes()
+                startPeriodicQuoteRefreshLoop()
               }
               is WebSocketFeedEvent.HeartbeatAck -> {
                 _uiState.update { current ->
@@ -430,8 +469,16 @@ class DashboardViewModel(
                   symbol = if (isPrimary) activeSettings.selectedSymbol else tick.token,
                   isPrimaryActiveToken = isPrimary,
                 )
+
+                val tickNowMs = currentTimeMillis()
+                if (tickNowMs - lastChainRefreshMs >= 3_000L) {
+                  lastChainRefreshMs = tickNowMs
+                  refreshDashboardOptionChain()
+                }
               }
               is WebSocketFeedEvent.Disconnected -> {
+                quoteRefreshJob?.cancel()
+                quoteRefreshJob = null
                 _uiState.update {
                   it.copy(
                     isWebSocketConnecting = false,
@@ -447,9 +494,26 @@ class DashboardViewModel(
       }
   }
 
+  private fun startPeriodicQuoteRefreshLoop() {
+    quoteRefreshJob?.cancel()
+    quoteRefreshJob =
+      scope.launch {
+        var batchIdx = 0
+        while (isActive) {
+          delay(20_000L)
+          if (_uiState.value.settings.hasJwtSession) {
+            repository.refreshQuotesBatchForFeed(batchIdx++)
+            refreshDashboardOptionChain()
+          }
+        }
+      }
+  }
+
   fun disconnectLiveFeed() {
     webSocketJob?.cancel()
     webSocketJob = null
+    quoteRefreshJob?.cancel()
+    quoteRefreshJob = null
     backgroundMonitorBridge.stopBackgroundFeed()
     scope.launch {
       _uiState.update { it.copy(isWebSocketConnecting = false) }
@@ -508,6 +572,7 @@ class DashboardViewModel(
       if (result.isSuccess) {
         verifySmartApiConnectivity()
         refreshMarqueeQuotes()
+        refreshDashboardOptionChain()
         scanScreener(fetchFromRemote = false)
         connectLiveFeed()
       }
@@ -585,6 +650,7 @@ class DashboardViewModel(
         }
         verifySmartApiConnectivity()
         refreshMarqueeQuotes()
+        refreshDashboardOptionChain()
         scanScreener(fetchFromRemote = false)
         connectLiveFeed()
       } else {
@@ -1235,23 +1301,37 @@ class DashboardViewModel(
     _uiState.update { it.copy(showCredentialsDialog = false) }
   }
 
-  fun openInstrumentPicker() {
-    _uiState.update { it.copy(showInstrumentPickerDialog = true, instrumentQuery = "") }
-    loadInstrumentResults("")
+  fun openInstrumentPicker(category: InstrumentPickerCategory = _uiState.value.instrumentPickerCategory) {
+    _uiState.update {
+      it.copy(
+        showInstrumentPickerDialog = true,
+        instrumentQuery = "",
+        instrumentPickerCategory = category,
+      )
+    }
+    loadInstrumentResults("", category)
   }
 
   fun dismissInstrumentPicker() {
     _uiState.update { it.copy(showInstrumentPickerDialog = false) }
   }
 
-  fun onInstrumentQueryChanged(query: String) {
-    _uiState.update { it.copy(instrumentQuery = query) }
-    loadInstrumentResults(query)
+  fun onInstrumentPickerCategorySelected(category: InstrumentPickerCategory) {
+    _uiState.update { it.copy(instrumentPickerCategory = category) }
+    loadInstrumentResults(_uiState.value.instrumentQuery, category)
   }
 
-  private fun loadInstrumentResults(query: String) {
+  fun onInstrumentQueryChanged(query: String) {
+    _uiState.update { it.copy(instrumentQuery = query) }
+    loadInstrumentResults(query, _uiState.value.instrumentPickerCategory)
+  }
+
+  private fun loadInstrumentResults(
+    query: String,
+    category: InstrumentPickerCategory = _uiState.value.instrumentPickerCategory,
+  ) {
     scope.launch {
-      val items = repository.searchInstruments(query)
+      val items = repository.searchInstruments(query, category)
       _uiState.update { it.copy(searchResults = items) }
     }
   }
@@ -1486,18 +1566,42 @@ class DashboardViewModel(
     _uiState.update { it.copy(showDhcpAssistantDialog = false) }
   }
 
-  fun openOptionChain(underlyingSymbol: String = _uiState.value.settings.selectedSymbol) {
-    val spot = _uiState.value.liveQuote?.ltp
-      ?: _uiState.value.candles.lastOrNull()?.close
-      ?: 24500.0
-    val derivatives = repository.getAvailableDerivatives()
-    val chain = com.aimit.smc.OptionsDerivativesAnalyzer.buildOptionChain(
-      underlyingSymbol = underlyingSymbol,
-      spotPrice = spot,
-      availableDerivatives = derivatives,
-    )
+  fun selectOptionChainUnderlying(root: String) {
+    val cleanRoot = root.uppercase().trim()
+    val spotHint =
+      if (_uiState.value.settings.selectedSymbol.equals(cleanRoot, ignoreCase = true)) {
+        _uiState.value.liveQuote?.ltp ?: _uiState.value.candles.lastOrNull()?.close
+      } else null
+    val chain = repository.buildLiveOptionChain(cleanRoot, spotPriceOverride = spotHint)
     _uiState.update {
       it.copy(
+        selectedOptionChainRoot = cleanRoot,
+        optionChain = chain,
+      )
+    }
+  }
+
+  fun refreshDashboardOptionChain() {
+    val root = _uiState.value.selectedOptionChainRoot
+    val spotHint =
+      if (_uiState.value.settings.selectedSymbol.equals(root, ignoreCase = true)) {
+        _uiState.value.liveQuote?.ltp ?: _uiState.value.candles.lastOrNull()?.close
+      } else null
+    val chain = repository.buildLiveOptionChain(root, spotPriceOverride = spotHint)
+    val counts = repository.getUniverseCoverageCounts()
+    _uiState.update { it.copy(optionChain = chain, universeCounts = counts) }
+  }
+
+  fun openOptionChain(underlyingSymbol: String = _uiState.value.selectedOptionChainRoot) {
+    val cleanRoot = underlyingSymbol.uppercase().trim().removeSuffix("-EQ").substringBefore(" ")
+    val spotHint =
+      if (_uiState.value.settings.selectedSymbol.equals(cleanRoot, ignoreCase = true)) {
+        _uiState.value.liveQuote?.ltp ?: _uiState.value.candles.lastOrNull()?.close
+      } else null
+    val chain = repository.buildLiveOptionChain(cleanRoot, spotPriceOverride = spotHint)
+    _uiState.update {
+      it.copy(
+        selectedOptionChainRoot = cleanRoot,
         optionChain = chain,
         showOptionChainModal = true,
       )
@@ -1510,6 +1614,7 @@ class DashboardViewModel(
 
   fun onCleared() {
     webSocketJob?.cancel()
+    quoteRefreshJob?.cancel()
     backgroundMonitorBridge.stopBackgroundFeed()
     scope.cancel()
   }

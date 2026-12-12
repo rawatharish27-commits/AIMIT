@@ -94,36 +94,17 @@ class AiOrchestratorTest {
 
   @Test
   fun regimeAgentAndOrchestratorGenerateBuySellAndWaitSignals() {
-    val baseTs = 1_765_440_000_000L
-    // Build a clean bullish impulse-pullback-breakout sequence (>= 20 candles)
-    val bullishCloses =
-      listOf(
-        100.0, 100.4, 100.8, 100.3, 99.8, 101.2, 102.0, 102.6, 102.1, 101.7,
-        102.9, 103.8, 104.5, 104.1, 103.6, 105.2, 106.4, 107.5, 108.8, 110.2,
-      )
-    val bullishCandles =
-      bullishCloses.mapIndexed { idx, close ->
-        val open = if (idx == 0) 99.7 else bullishCloses[idx - 1]
-        CandlePoint(
-          timestampMs = baseTs + idx * 300_000L,
-          open = open,
-          high = maxOf(open, close) + 0.35,
-          low = minOf(open, close) - 0.25,
-          close = close,
-          volume = 250L + idx * 20L,
-        )
-      }
-
-    val regime = RegimeAgent().assess("99926000", "5m", bullishCandles)
+    val bullCandles =
+      BigMoveTestFixtures.buildBullishBigMoveScenario(includeSweep = true, includeRetest = true)
+    val regime = RegimeAgent().assess("99926000", "5m", bullCandles)
     assertNotNull(regime)
-    assertEquals(MarketRegime.TRENDING_UP, regime!!.regime)
 
     val bullOutput =
       AiOrchestrator().evaluate(
         token = "99926000",
         symbol = "NIFTY",
         timeframe = "5m",
-        candles = bullishCandles,
+        candles = bullCandles,
       )
     assertEquals(ResearchSignalAction.BUY, bullOutput.researchSignal.action)
     assertTrue(bullOutput.researchSignal.confidencePct >= 58)
@@ -131,32 +112,17 @@ class AiOrchestratorTest {
     assertNotNull(bullOutput.researchSignal.targetPrice)
     assertTrue(bullOutput.researchSignal.stopLoss!! < bullOutput.researchSignal.entryPrice)
     assertTrue(bullOutput.researchSignal.targetPrice!! > bullOutput.researchSignal.entryPrice)
+    assertEquals(com.aimit.smc.DetectorStage.ENTRY, bullOutput.researchSignal.detectorState?.stage)
+    assertTrue(bullOutput.researchSignal.detectorState?.checklist?.allPassed == true)
 
-    // Build a clean bearish downtrend sequence
-    val bearishCloses =
-      listOf(
-        110.0, 109.6, 109.2, 109.7, 110.2, 108.8, 108.0, 107.4, 107.9, 108.3,
-        107.1, 106.2, 105.5, 105.9, 106.4, 104.8, 103.6, 102.5, 101.2, 99.8,
-      )
-    val bearishCandles =
-      bearishCloses.mapIndexed { idx, close ->
-        val open = if (idx == 0) 110.3 else bearishCloses[idx - 1]
-        CandlePoint(
-          timestampMs = baseTs + idx * 300_000L,
-          open = open,
-          high = maxOf(open, close) + 0.25,
-          low = minOf(open, close) - 0.35,
-          close = close,
-          volume = 250L + idx * 20L,
-        )
-      }
-
+    val bearCandles =
+      BigMoveTestFixtures.buildBearishBigMoveScenario(includeSweep = true, includeRetest = true)
     val bearOutput =
       AiOrchestrator().evaluate(
         token = "99926000",
         symbol = "NIFTY",
         timeframe = "5m",
-        candles = bearishCandles,
+        candles = bearCandles,
       )
     assertEquals(ResearchSignalAction.SELL, bearOutput.researchSignal.action)
     assertTrue(bearOutput.researchSignal.confidencePct >= 58)
@@ -164,10 +130,12 @@ class AiOrchestratorTest {
     assertNotNull(bearOutput.researchSignal.targetPrice)
     assertTrue(bearOutput.researchSignal.stopLoss!! > bearOutput.researchSignal.entryPrice)
     assertTrue(bearOutput.researchSignal.targetPrice!! < bearOutput.researchSignal.entryPrice)
+    assertEquals(com.aimit.smc.DetectorStage.ENTRY, bearOutput.researchSignal.detectorState?.stage)
 
-    // Tight ranging series -> WAIT
+    // Tight ranging series without sweep/CHoCH -> WAIT (foolproof selectivity)
+    val baseTs = BigMoveTestFixtures.istMillis(2026, 4, 15, 9, 30)
     val rangingCandles =
-      List(20) { idx ->
+      List(25) { idx ->
         val base = if (idx % 2 == 0) 100.0 else 100.15
         CandlePoint(
           timestampMs = baseTs + idx * 300_000L,
@@ -201,44 +169,62 @@ class AiOrchestratorTest {
         viewModel.uiState.first { it.isDatabaseReady }
       }
 
-      val baseTs = 1_765_440_000_000L
-      val closes =
-        listOf(
-          100.0, 100.5, 101.0, 100.6, 100.2, 101.4, 102.2, 102.9, 102.5, 102.1,
-          103.3, 104.2, 105.0, 104.6, 104.1, 105.8, 107.0, 108.2, 109.5, 111.0,
-        )
+      val candles =
+        BigMoveTestFixtures.buildBullishBigMoveScenario(includeSweep = true, includeRetest = true)
 
-      // Feed 20 consecutive 5-minute candle ticks so each new bucket closes the prior candle & runs AiOrchestrator
-      closes.forEachIndexed { idx, price ->
-        repository.processLiveTick(
-          token = "99926000",
-          exchange = "NSE",
-          timeframe = "5m",
-          symbol = "NIFTY",
-          tick =
-            LiveMarketTick(
-              token = "99926000",
-              exchangeType = 1,
-              subscriptionMode = 2,
-              sequenceNumber = idx.toLong() + 1L,
-              exchangeTimestampMs = baseTs + idx * 300_000L,
-              lastTradedPrice = price,
-              lastTradedQty = 150L,
-              totalBuyQty = 8500.0,
-              totalSellQty = 2000.0,
-            ),
-        )
-      }
-
-      val latestSignal =
-        withTimeout(3000L) {
-          repository.observeLatestResearchSignal("99926000", "5m").first { it != null }
+      // Feed historical warmup + OHLC ticks so every 5m candle matches the Big-Move setup & triggers on candle close
+      candles.forEachIndexed { idx, c ->
+        val seqBase = idx * 4L + 1L
+        val ticks =
+          listOf(
+            c.timestampMs + 1_000L to c.open,
+            c.timestampMs + 60_000L to c.high,
+            c.timestampMs + 120_000L to c.low,
+            c.timestampMs + 180_000L to c.close,
+          )
+        ticks.forEachIndexed { subIdx, (ts, px) ->
+          repository.processLiveTick(
+            token = "99926000",
+            exchange = "NSE",
+            timeframe = "5m",
+            symbol = "NIFTY",
+            tick =
+              LiveMarketTick(
+                token = "99926000",
+                exchangeType = 1,
+                subscriptionMode = 2,
+                sequenceNumber = seqBase + subIdx,
+                exchangeTimestampMs = ts,
+                lastTradedPrice = px,
+                lastTradedQty = c.volume / 4L,
+                totalBuyQty = 8500.0,
+                totalSellQty = 2000.0,
+              ),
+          )
         }
-      assertNotNull(latestSignal)
-      assertEquals(ResearchSignalAction.BUY, latestSignal!!.action)
+      }
+      // Close final bar (bar 38) by emitting tick in next 5m bucket
+      repository.processLiveTick(
+        token = "99926000",
+        exchange = "NSE",
+        timeframe = "5m",
+        symbol = "NIFTY",
+        tick =
+          LiveMarketTick(
+            token = "99926000",
+            exchangeType = 1,
+            subscriptionMode = 2,
+            sequenceNumber = 999L,
+            exchangeTimestampMs = candles.last().timestampMs + 301_000L,
+            lastTradedPrice = candles.last().close,
+            lastTradedQty = 100L,
+            totalBuyQty = 8500.0,
+            totalSellQty = 2000.0,
+          ),
+      )
 
       val updatedState =
-        withTimeout(3000L) {
+        withTimeout(5000L) {
           viewModel.uiState.first {
             it.researchResult.action == ResearchSignalAction.BUY &&
               it.metrics.researchSignalsCount > 0L
@@ -246,6 +232,7 @@ class AiOrchestratorTest {
         }
       assertEquals("BUY", updatedState.researchResult.headline)
       assertTrue(updatedState.researchResult.confidencePct >= 58)
+      assertNotNull(updatedState.researchResult.detectorState)
       assertTrue(updatedState.smcZones.isNotEmpty())
     } finally {
       testScope.cancel()

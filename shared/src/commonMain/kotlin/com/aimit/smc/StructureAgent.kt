@@ -8,7 +8,7 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 class StructureAgent(
-  private val swingLookback: Int = 2,
+  private val swingLookback: Int = 5,
 ) : SmcAgent {
   override val name: String = "StructureAgent"
 
@@ -24,7 +24,8 @@ class StructureAgent(
     timeframe: String,
     candles: List<CandlePoint>,
   ): List<AgentResultItem> {
-    if (candles.size < swingLookback * 2 + 2) return emptyList()
+    val effLookback = if (candles.size >= 20) swingLookback else minOf(swingLookback, 2)
+    if (candles.size < effLookback * 2 + 2) return emptyList()
 
     val now = currentTimeMillis()
     val results = mutableListOf<AgentResultItem>()
@@ -32,9 +33,9 @@ class StructureAgent(
     var lastSwingHigh: SwingPoint? = null
     var lastSwingLow: SwingPoint? = null
 
-    for (i in (swingLookback * 2) until candles.size) {
-      val pivotIdx = i - swingLookback
-      if (isSwingHigh(candles, pivotIdx)) {
+    for (i in (effLookback * 2) until candles.size) {
+      val pivotIdx = i - effLookback
+      if (isSwingHigh(candles, pivotIdx, effLookback)) {
         lastSwingHigh =
           SwingPoint(
             index = pivotIdx,
@@ -42,7 +43,7 @@ class StructureAgent(
             timestampMs = candles[pivotIdx].timestampMs,
           )
       }
-      if (isSwingLow(candles, pivotIdx)) {
+      if (isSwingLow(candles, pivotIdx, effLookback)) {
         lastSwingLow =
           SwingPoint(
             index = pivotIdx,
@@ -118,7 +119,7 @@ class StructureAgent(
       }
     }
 
-    val sequenceTags = TechnicalIndicatorEngine.computeSwingSequence(candles, swingLookback).takeLast(4)
+    val sequenceTags = TechnicalIndicatorEngine.computeSwingSequence(candles, effLookback).takeLast(4)
     val paPattern = TechnicalIndicatorEngine.detectPriceActionPattern(candles)
     val seqText = if (sequenceTags.isNotEmpty()) sequenceTags.joinToString("→") { it.label } else "--"
 
@@ -132,20 +133,20 @@ class StructureAgent(
       .take(25)
   }
 
-  private fun isSwingHigh(candles: List<CandlePoint>, idx: Int): Boolean {
-    if (idx < swingLookback || idx + swingLookback >= candles.size) return false
+  private fun isSwingHigh(candles: List<CandlePoint>, idx: Int, lookback: Int): Boolean {
+    if (idx < lookback || idx + lookback >= candles.size) return false
     val candidate = candles[idx].high
-    for (offset in 1..swingLookback) {
+    for (offset in 1..lookback) {
       if (candidate <= candles[idx - offset].high) return false
       if (candidate < candles[idx + offset].high) return false
     }
     return true
   }
 
-  private fun isSwingLow(candles: List<CandlePoint>, idx: Int): Boolean {
-    if (idx < swingLookback || idx + swingLookback >= candles.size) return false
+  private fun isSwingLow(candles: List<CandlePoint>, idx: Int, lookback: Int): Boolean {
+    if (idx < lookback || idx + lookback >= candles.size) return false
     val candidate = candles[idx].low
-    for (offset in 1..swingLookback) {
+    for (offset in 1..lookback) {
       if (candidate >= candles[idx - offset].low) return false
       if (candidate > candles[idx + offset].low) return false
     }

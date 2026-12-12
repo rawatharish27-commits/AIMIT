@@ -8,6 +8,9 @@ import kotlin.math.roundToInt
 
 class RegimeAgent(
   private val lookback: Int = 14,
+  private val dispMult: Double = 1.3,
+  private val minBodyRatio: Double = 0.6,
+  private val dispWindowBars: Int = 3,
 ) : SmcAgent {
   override val name: String = "RegimeAgent"
 
@@ -33,29 +36,55 @@ class RegimeAgent(
   ): RegimeAssessment? {
     if (candles.size < lookback + 1) return null
 
-    val window = candles.takeLast(lookback + 1)
-    val latest = window.last()
-    val first = window.first()
-
-    var pathLength = 0.0
-    var trSum = 0.0
-    for (i in 1 until window.size) {
-      val curr = window[i]
-      val prev = window[i - 1]
-      pathLength += abs(curr.close - prev.close)
+    // Wilder's ATR across all candles matching Python indicators.py: ewm(alpha=1/atr_len, adjust=False)
+    val atrSeries = DoubleArray(candles.size) { Double.NaN }
+    var ewmAtr = candles[0].high - candles[0].low
+    val alphaAtr = 1.0 / lookback.coerceAtLeast(1)
+    for (i in 1 until candles.size) {
+      val curr = candles[i]
+      val prev = candles[i - 1]
       val tr =
         max(
           curr.high - curr.low,
           max(abs(curr.high - prev.close), abs(curr.low - prev.close)),
         )
-      trSum += tr
+      ewmAtr = alphaAtr * tr + (1.0 - alphaAtr) * ewmAtr
+      if (i + 1 >= lookback) {
+        atrSeries[i] = ewmAtr
+      }
+    }
+
+    val window = candles.takeLast(lookback + 1)
+    val latest = window.last()
+    val first = window.first()
+
+    var pathLength = 0.0
+    for (i in 1 until window.size) {
+      pathLength += abs(window[i].close - window[i - 1].close)
     }
 
     val netMove = latest.close - first.close
     val efficiencyRatio =
       if (pathLength > 0.0) (abs(netMove) / pathLength).coerceIn(0.0, 1.0) else 0.0
-    val atr = trSum / lookback.toDouble()
-    val atrPct = if (latest.close > 0.0) (atr / latest.close) * 100.0 else 0.0
+    val wilderAtr = atrSeries.last().takeIf { !it.isNaN() } ?: ewmAtr
+    val atrPct = if (latest.close > 0.0) (wilderAtr / latest.close) * 100.0 else 0.0
+
+    // Check Python displacement rule in recent dispWin (=3) bars
+    var recentBullDisp = false
+    var recentBearDisp = false
+    val startDisp = (candles.size - dispWindowBars).coerceAtLeast(0)
+    for (i in startDisp until candles.size) {
+      val a = atrSeries[i]
+      if (!a.isNaN() && a > 0.0) {
+        val c = candles[i]
+        val body = abs(c.close - c.open)
+        val rng = max(c.high - c.low, 1e-9)
+        if (body >= dispMult * a && (body / rng) >= minBodyRatio) {
+          if (c.close > c.open) recentBullDisp = true
+          else if (c.close < c.open) recentBearDisp = true
+        }
+      }
+    }
 
     val regime =
       when {
@@ -67,19 +96,28 @@ class RegimeAgent(
       }
 
     val direction =
-      when (regime) {
-        MarketRegime.TRENDING_UP -> SmcDirection.BULLISH
-        MarketRegime.TRENDING_DOWN -> SmcDirection.BEARISH
-        MarketRegime.RANGING,
-        MarketRegime.HIGH_VOLATILITY -> SmcDirection.NEUTRAL
+      when {
+        recentBullDisp && !recentBearDisp -> SmcDirection.BULLISH
+        recentBearDisp && !recentBullDisp -> SmcDirection.BEARISH
+        regime == MarketRegime.TRENDING_UP -> SmcDirection.BULLISH
+        regime == MarketRegime.TRENDING_DOWN -> SmcDirection.BEARISH
+        else -> SmcDirection.NEUTRAL
       }
 
     val confidence =
-      when (regime) {
-        MarketRegime.TRENDING_UP,
-        MarketRegime.TRENDING_DOWN -> (0.60 + efficiencyRatio * 0.35).coerceIn(0.60, 0.95)
-        MarketRegime.HIGH_VOLATILITY -> 0.72
-        MarketRegime.RANGING -> 0.65
+      when {
+        recentBullDisp || recentBearDisp -> (0.72 + efficiencyRatio * 0.22).coerceIn(0.70, 0.95)
+        regime == MarketRegime.TRENDING_UP || regime == MarketRegime.TRENDING_DOWN ->
+          (0.60 + efficiencyRatio * 0.35).coerceIn(0.60, 0.95)
+        regime == MarketRegime.HIGH_VOLATILITY -> 0.72
+        else -> 0.65
+      }
+
+    val dispLabel =
+      when {
+        recentBullDisp -> "Disp BULL (>=${dispMult}x ATR)"
+        recentBearDisp -> "Disp BEAR (>=${dispMult}x ATR)"
+        else -> "No Disp"
       }
 
     val now = currentTimeMillis()
@@ -98,7 +136,7 @@ class RegimeAgent(
         status = ZoneStatus.ACTIVE,
         candleTimestampMs = latest.timestampMs,
         summary =
-          "${regime.label} (ER ${(efficiencyRatio * 100).roundToInt()}%, ATR ${format2(atrPct)}%)",
+          "${regime.label} (ER ${(efficiencyRatio * 100).roundToInt()}%, W-ATR ${format2(wilderAtr)}/${format2(atrPct)}%, $dispLabel)",
         createdAt = now,
       )
 

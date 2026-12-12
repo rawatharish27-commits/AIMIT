@@ -1,0 +1,35 @@
+CREATE TABLE instrument_quotes (
+    token TEXT NOT NULL,
+    exch_seg TEXT NOT NULL,
+    ltp REAL NOT NULL DEFAULT 0.0,
+    net_change REAL NOT NULL DEFAULT 0.0,
+    change_pct REAL NOT NULL DEFAULT 0.0,
+    open_interest INTEGER NOT NULL DEFAULT 0,
+    volume INTEGER NOT NULL DEFAULT 0,
+    day_open REAL NOT NULL DEFAULT 0.0,
+    day_high REAL NOT NULL DEFAULT 0.0,
+    day_low REAL NOT NULL DEFAULT 0.0,
+    prev_close REAL NOT NULL DEFAULT 0.0,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY(token, exch_seg)
+);
+
+CREATE INDEX idx_instrument_quotes_token ON instrument_quotes(token);
+
+upsertInstrumentQuote:
+INSERT OR REPLACE INTO instrument_quotes (
+    token, exch_seg, ltp, net_change, change_pct, open_interest, volume,
+    day_open, day_high, day_low, prev_close, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+
+getInstrumentQuote:
+SELECT * FROM instrument_quotes WHERE token = ? AND exch_seg = ?;
+
+getAllInstrumentQuotes:
+SELECT * FROM instrument_quotes ORDER BY updated_at DESC;
+
+countInstrumentQuotes:
+SELECT COUNT(*) FROM instrument_quotes;
+
+clearInstrumentQuotes:
+DELETE FROM instrument_quotes;

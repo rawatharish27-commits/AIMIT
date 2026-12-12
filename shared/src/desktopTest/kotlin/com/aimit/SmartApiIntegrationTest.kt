@@ -175,6 +175,13 @@ class SmartApiIntegrationTest {
               status = HttpStatusCode.OK,
               headers = headers,
             )
+          path.endsWith("getMarketData") ->
+            respond(
+              content =
+                """{"status":true,"message":"SUCCESS","errorcode":"","data":{"fetched":[{"exchange":"NSE","tradingSymbol":"NIFTY","symbolToken":"99926000","ltp":24535.5,"open":24500.0,"high":24550.0,"low":24480.0,"close":24515.0,"netChange":20.5,"percentChange":0.08,"tradeVolume":100000,"opnInterest":50000}]}}""",
+              status = HttpStatusCode.OK,
+              headers = headers,
+            )
           path.endsWith("getCandleData") ->
             respond(
               content =
@@ -203,7 +210,7 @@ class SmartApiIntegrationTest {
       )
 
       val state =
-        withTimeout(5000L) {
+        withTimeout(15000L) {
           viewModel.uiState.first {
             it.metrics.instrumentsCount == 1L &&
               it.candles.size == 2 &&

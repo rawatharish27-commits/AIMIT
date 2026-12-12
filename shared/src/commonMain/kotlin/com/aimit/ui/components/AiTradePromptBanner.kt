@@ -58,8 +58,15 @@ fun AiTradePromptBanner(
     if (latestSignal != null) {
       val signalColor =
         if (latestSignal.action == ResearchSignalAction.BUY) AimitColors.EmeraldBull else AimitColors.CrimsonBear
+      val det = latestSignal.detectorState
       val slText = latestSignal.stopLoss?.let { " • SL ${formatPrice(it)}" } ?: ""
-      val tpText = latestSignal.targetPrice?.let { " • Target ${formatPrice(it)}" } ?: ""
+      val tp1Text = (latestSignal.slTargetPlan?.target1 ?: det?.tp1)?.let { " • TP1 ${formatPrice(it)}" } ?: ""
+      val tp2Text = latestSignal.targetPrice?.let { " • TP2 ${formatPrice(it)}" } ?: ""
+      val obText =
+        if (det?.entryZoneLow != null && det.entryZoneHigh != null) {
+          " • OB [${formatPrice(det.entryZoneLow)}–${formatPrice(det.entryZoneHigh)}]"
+        } else ""
+      val overlapTag = if (det?.obFvgOverlap == true) " • OB+FVG" else ""
 
       Surface(
         modifier = Modifier.fillMaxWidth().testTag("ai_trade_prompt_banner"),
@@ -89,7 +96,7 @@ fun AiTradePromptBanner(
                   )
                   Spacer(modifier = Modifier.width(5.dp))
                   Text(
-                    text = "AI SIGNAL: ${latestSignal.action.label} (${latestSignal.confidencePct}% CONF)",
+                    text = "BIG-MOVE ${latestSignal.action.label} (${latestSignal.confidencePct}%$overlapTag)",
                     fontFamily = monoFont,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Bold,
@@ -115,7 +122,7 @@ fun AiTradePromptBanner(
           Spacer(modifier = Modifier.height(8.dp))
 
           Text(
-            text = "${latestSignal.symbol} ${latestSignal.timeframe} • ${latestSignal.regime.label}$slText$tpText",
+            text = "${latestSignal.symbol} ${latestSignal.timeframe}$obText$slText$tp1Text$tp2Text",
             fontFamily = monoFont,
             fontSize = 11.sp,
             color = AimitColors.TextPrimary,

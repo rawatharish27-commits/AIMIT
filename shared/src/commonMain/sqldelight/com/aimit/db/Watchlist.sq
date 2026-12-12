@@ -65,3 +65,7 @@ WHERE category = 'COMMODITY' AND (symbol LIKE '%CE' OR symbol LIKE '%PE');
 
 countWatchlistItems:
 SELECT COUNT(*) FROM watchlist_items;
+
+deletePlaceholderWatchlistItems:
+DELETE FROM watchlist_items
+WHERE token LIKE 'PH_%' OR token LIKE 'PLCH_%';

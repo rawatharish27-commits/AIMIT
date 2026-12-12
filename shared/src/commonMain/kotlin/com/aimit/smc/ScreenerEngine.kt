@@ -18,6 +18,7 @@ data class ScreenerCandidateInput(
   val candles1h: List<CandlePoint> = emptyList(),
   val candles1d: List<CandlePoint> = emptyList(),
   val livePrice: Double? = null,
+  val realTickDeltas: List<Double?>? = null,
 )
 
 data class ScreenerCycleResult(
@@ -30,9 +31,9 @@ data class ScreenerCycleResult(
  * Stage 1 (Screener Discovery): scans MTF candles across Equity Stocks, Equity F&O,
  *   MCX Commodities, and Indices to surface active directional candidates.
  * Stage 2 (Sequential 7-Agent Reconfirmation): passes each candidate one-by-one through
- *   Structure -> Liquidity -> FVG -> OrderBlock -> OrderFlow -> Regime -> SessionVWAP,
- *   5m+15m MTF Gate, Coupled StopLossTargetEngine, OptionsDerivativesAnalyzer, and
- *   StrategyAccuracyValidator. Only reconfirmed setups enter the Top 10 / Top 20 list.
+ *   BigMoveDetectorEngine (Sweep -> CHoCH/BOS -> Disp -> FVG -> TickCVD -> Causal 15m HTF -> OB Retest),
+ *   Coupled StopLossTargetEngine, OptionsDerivativesAnalyzer, and StrategyAccuracyValidator.
+ *   Only reconfirmed ENTRY setups enter the Top 10 / Top 20 list.
  */
 object ScreenerEngine {
 
@@ -43,6 +44,7 @@ object ScreenerEngine {
     minRiskReward: Double = 1.5,
     maxResults: Int = 20,
     availableDerivatives: List<InstrumentItem> = emptyList(),
+    enforceSessionFilter: Boolean = true,
   ): List<ScreenerTradeSetup> =
     runCycle(
       candidates = candidates,
@@ -51,6 +53,7 @@ object ScreenerEngine {
       minRiskReward = minRiskReward,
       maxResults = maxResults,
       availableDerivatives = availableDerivatives,
+      enforceSessionFilter = enforceSessionFilter,
     ).setups
 
   fun runCycle(
@@ -60,6 +63,7 @@ object ScreenerEngine {
     minRiskReward: Double = 1.5,
     maxResults: Int = 20,
     availableDerivatives: List<InstrumentItem> = emptyList(),
+    enforceSessionFilter: Boolean = true,
     onItemEvaluated: ((scanned: Int, total: Int, candidate: ScreenerCandidateInput, isVerified: Boolean) -> Unit)? = null,
   ): ScreenerCycleResult {
     val now = currentTimeMillis()
@@ -96,7 +100,7 @@ object ScreenerEngine {
           "1d" to candidate.candles1d,
         )
 
-      // Sequential Stage 2: 7-Agent Reconfirmation + Coupled SL/Target + Options Gate
+      // Sequential Stage 2: 7-Agent Big-Move Reconfirmation + Coupled SL/Target + Options Gate
       val output =
         orchestrator.evaluate(
           token = candidate.item.token,
@@ -110,6 +114,8 @@ object ScreenerEngine {
           exchangeSegment = candidate.item.exchangeSegment,
           candlesByTimeframe = candlesMap,
           availableDerivatives = availableDerivatives,
+          realTickDeltas = candidate.realTickDeltas,
+          enforceSessionFilter = enforceSessionFilter,
         )
 
       val sig = output.researchSignal

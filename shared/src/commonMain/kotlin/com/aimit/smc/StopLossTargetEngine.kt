@@ -24,7 +24,43 @@ object StopLossTargetEngine {
     regime: MarketRegime,
     mtfStatus: MultiTimeframeStatus,
     htfCandles: List<CandlePoint>? = null,
+    detectorState: DetectorStateSnapshot? = null,
   ): SlTargetPlan? {
+    if (
+      detectorState != null &&
+        (detectorState.stage == DetectorStage.ENTRY ||
+          detectorState.stage == DetectorStage.TAKE_PROFIT_WARNING) &&
+        detectorState.direction != null &&
+        detectorState.stopLoss != null &&
+        detectorState.tp1 != null &&
+        detectorState.tp2 != null &&
+        entryPrice > 0.0
+    ) {
+      val dir = if (detectorState.direction == ResearchSignalAction.BUY) 1 else -1
+      val sl = detectorState.stopLoss
+      val risk = max(abs(entryPrice - sl), snapshot.atr14 * 0.25)
+      val tp1 = detectorState.tp1
+      val tp2 = detectorState.tp2
+      val tp3Runner = round2(max(0.05, entryPrice + dir * risk * 4.5))
+      val rr = (((abs(tp2 - entryPrice)) / risk) * 100.0).roundToInt() / 100.0
+      val overlapTag = if (detectorState.obFvgOverlap) " + OB/FVG Overlap" else ""
+      return SlTargetPlan(
+        entryPrice = entryPrice,
+        stopLoss = round2(sl),
+        target1 = round2(tp1),
+        target2 = round2(tp2),
+        target3Runner = tp3Runner,
+        primaryTarget = round2(tp2),
+        riskRewardRatio = rr.coerceAtLeast(1.5),
+        setupPatternTag = "Big-Move Sweep→CHoCH→OB Retest$overlapTag",
+        isBigExpansionSetup = true,
+        slAnchorReason =
+          if (detectorState.tp1Hit) "TP1 Hit → SL trailed to Breakeven (${round2(sl)})"
+          else "OB/Sweep Extreme ± 0.1 ATR (${round2(sl)})",
+        tpAnchorReason = "TP1 1R→BE (${round2(tp1)}) • TP2 3R (${round2(tp2)}) • Runner ${round2(tp3Runner)}",
+      )
+    }
+
     if (action == ResearchSignalAction.WAIT || entryPrice <= 0.0 || candles.isEmpty()) {
       return null
     }

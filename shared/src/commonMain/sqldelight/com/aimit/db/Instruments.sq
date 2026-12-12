@@ -12,6 +12,7 @@ CREATE TABLE instruments (
 
 CREATE INDEX idx_instruments_symbol ON instruments(symbol);
 CREATE INDEX idx_instruments_exch_seg ON instruments(exch_seg);
+CREATE INDEX idx_instruments_type ON instruments(instrument_type);
 
 upsertInstrument:
 INSERT OR REPLACE INTO instruments (
@@ -29,13 +30,42 @@ LIMIT 100;
 
 getDerivativesFromMaster:
 SELECT * FROM instruments
-WHERE (exch_seg IN ('NFO', 'BFO') AND instrument_type IN ('FUTIDX', 'FUTSTK', 'OPTIDX'))
+WHERE (exch_seg IN ('NFO', 'BFO') AND instrument_type IN ('FUTIDX', 'FUTSTK', 'OPTIDX', 'OPTSTK'))
    OR (exch_seg = 'MCX' AND instrument_type IN ('FUTCOM', 'OPTFUT'))
 ORDER BY symbol ASC
-LIMIT 120;
+LIMIT 500;
+
+getEquitiesFromMaster:
+SELECT * FROM instruments
+WHERE exch_seg = 'NSE' AND instrument_type = 'EQ'
+ORDER BY symbol ASC;
+
+getIndicesFromMaster:
+SELECT * FROM instruments
+WHERE (instrument_type = 'INDEX' OR symbol IN ('NIFTY', 'BANKNIFTY', 'FINNIFTY', 'MIDCPNIFTY', 'SENSEX', 'BANKEX'))
+ORDER BY symbol ASC;
+
+getFuturesFromMaster:
+SELECT * FROM instruments
+WHERE instrument_type IN ('FUTIDX', 'FUTSTK', 'FUTCOM')
+ORDER BY symbol ASC;
+
+getOptionChainContracts:
+SELECT * FROM instruments
+WHERE (name = :rootSymbol OR symbol LIKE :rootSymbol || '%')
+  AND (exch_seg = :exchangeSegment OR :exchangeSegment = '')
+  AND strike > 0
+ORDER BY strike ASC;
+
+countOptStk:
+SELECT COUNT(*) FROM instruments WHERE instrument_type = 'OPTSTK' OR instrument_type = 'OPTIDX' OR instrument_type = 'OPTFUT';
 
 countInstruments:
 SELECT COUNT(*) FROM instruments;
 
 clearInstruments:
 DELETE FROM instruments;
+
+deletePlaceholderInstruments:
+DELETE FROM instruments
+WHERE token LIKE 'PH_%' OR token LIKE 'PLCH_%';

@@ -6,6 +6,8 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -40,12 +42,16 @@ import androidx.compose.ui.unit.sp
 import com.aimit.domain.model.DatabaseMetrics
 import com.aimit.domain.model.ResearchResultState
 import com.aimit.domain.model.ResearchSignalAction
+import com.aimit.smc.DetectorStage
 import com.aimit.smc.OptionsTradePlan
 import com.aimit.smc.ResearchSignal
+import com.aimit.smc.StrategyChecklist
 import com.aimit.ui.theme.AimitColors
 import com.aimit.ui.theme.LocalMonoFontFamily
 import kotlin.math.abs
 import kotlin.math.roundToInt
+
+@OptIn(ExperimentalLayoutApi::class)
 
 @Composable
 fun ResearchResultCard(
@@ -58,11 +64,14 @@ fun ResearchResultCard(
   modifier: Modifier = Modifier,
 ) {
   val monoFont = LocalMonoFontFamily.current
+  val det = researchResult.detectorState ?: latestSignal?.detectorState
   val signalColor =
-    when (researchResult.action) {
-      ResearchSignalAction.BUY -> AimitColors.EmeraldBull
-      ResearchSignalAction.SELL -> AimitColors.CrimsonBear
-      ResearchSignalAction.WAIT -> AimitColors.AmberWait
+    when {
+      researchResult.action == ResearchSignalAction.BUY -> AimitColors.EmeraldBull
+      researchResult.action == ResearchSignalAction.SELL -> AimitColors.CrimsonBear
+      det?.stage == DetectorStage.ARMED -> AimitColors.CyanAccent
+      det?.isDailyLocked == true -> AimitColors.CrimsonBear
+      else -> AimitColors.AmberWait
     }
   val signalIcon =
     when (researchResult.action) {
@@ -265,44 +274,83 @@ fun ResearchResultCard(
         }
       }
 
+      // Big-Move Strategy Checkpoints (7/7) & Daily Discipline / TickCVD Bar
+      if (det != null) {
+        Spacer(modifier = Modifier.height(12.dp))
+        BigMoveChecklistStrip(
+          checklist = det.checklist,
+          stage = det.stage,
+          signalsToday = det.signalsToday,
+          maxSignalsPerDay = det.maxSignalsPerDay,
+          consecSl = det.consecSl,
+          maxConsecSl = det.maxConsecSl,
+          isDailyLocked = det.isDailyLocked,
+          cvdCoveragePct = det.cvdCoveragePct,
+          cvdZ = det.cvdZ,
+          obFvgOverlap = det.obFvgOverlap,
+        )
+      }
+
       val plan = latestSignal?.slTargetPlan
-      if (
-        researchResult.action != ResearchSignalAction.WAIT &&
+      val isArmedOrLive =
+        (researchResult.action != ResearchSignalAction.WAIT &&
           researchResult.entryPrice != null &&
           researchResult.stopLoss != null &&
-          researchResult.targetPrice != null
-      ) {
+          researchResult.targetPrice != null) ||
+          (det != null &&
+            det.stage == DetectorStage.ARMED &&
+            det.entryZoneLow != null &&
+            det.entryZoneHigh != null &&
+            det.stopLoss != null)
+      if (isArmedOrLive) {
+        val displayEntry =
+          if (researchResult.action != ResearchSignalAction.WAIT && researchResult.entryPrice != null) {
+            formatSignalPrice(researchResult.entryPrice)
+          } else if (det?.entryZoneLow != null && det.entryZoneHigh != null) {
+            "${formatSignalPrice(det.entryZoneLow)}–${formatSignalPrice(det.entryZoneHigh)}"
+          } else "--"
+        val displaySl = researchResult.stopLoss ?: det?.stopLoss ?: 0.0
+        val displayTp1 = plan?.target1 ?: det?.tp1
+        val displayTp2 = researchResult.targetPrice ?: plan?.target2 ?: det?.tp2
+        val headerTag =
+          when {
+            det?.stage == DetectorStage.ARMED ->
+              "ARMED ${det.direction?.label ?: ""} • WAITING OB RETEST${if (det.obFvgOverlap) " + FVG" else ""}"
+            det?.stage == DetectorStage.TAKE_PROFIT_WARNING ->
+              "TP1 HIT • SL AT BREAKEVEN (${formatSignalPrice(displaySl)})"
+            plan != null -> plan.setupPatternTag.uppercase()
+            else -> "BIG-MOVE OB RETEST PLAN"
+          }
         Spacer(modifier = Modifier.height(12.dp))
         Column(
           modifier =
             Modifier.fillMaxWidth()
               .background(AimitColors.ObsidianVoid.copy(alpha = 0.7f), RoundedCornerShape(8.dp))
-              .border(1.dp, signalColor.copy(alpha = 0.3f), RoundedCornerShape(8.dp))
+              .border(1.dp, signalColor.copy(alpha = 0.35f), RoundedCornerShape(8.dp))
               .padding(horizontal = 12.dp, vertical = 8.dp)
               .testTag("research_trade_plan_strip"),
           verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-          if (plan != null) {
-            Row(
-              modifier = Modifier.fillMaxWidth(),
-              horizontalArrangement = Arrangement.SpaceBetween,
-              verticalAlignment = Alignment.CenterVertically,
-            ) {
-              Text(
-                text = plan.setupPatternTag.uppercase(),
-                fontFamily = monoFont,
-                fontSize = 9.sp,
-                fontWeight = FontWeight.Bold,
-                color = if (plan.isBigExpansionSetup) AimitColors.AmberWait else AimitColors.CyanAccent,
-              )
-              Text(
-                text = "R:R 1:${formatScore(plan.riskRewardRatio)}",
-                fontFamily = monoFont,
-                fontSize = 9.sp,
-                fontWeight = FontWeight.Bold,
-                color = AimitColors.CyanAccent,
-              )
-            }
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Text(
+              text = headerTag,
+              fontFamily = monoFont,
+              fontSize = 9.sp,
+              fontWeight = FontWeight.Bold,
+              color = if (det?.stage == DetectorStage.ARMED) AimitColors.CyanAccent else AimitColors.AmberWait,
+              modifier = Modifier.weight(1f),
+            )
+            Text(
+              text = "R:R 1:${formatScore(plan?.riskRewardRatio ?: det?.riskReward ?: 3.0)}",
+              fontFamily = monoFont,
+              fontSize = 9.sp,
+              fontWeight = FontWeight.Bold,
+              color = AimitColors.CyanAccent,
+            )
           }
 
           Row(
@@ -310,30 +358,27 @@ fun ResearchResultCard(
             horizontalArrangement = Arrangement.SpaceBetween,
           ) {
             TradeLevelItem(
-              label = "ENTRY",
-              value = formatSignalPrice(researchResult.entryPrice),
+              label = if (det?.stage == DetectorStage.ARMED) "OB ZONE" else "ENTRY",
+              value = displayEntry,
               color = AimitColors.TextPrimary,
             )
             TradeLevelItem(
-              label = "STOP LOSS",
-              value = formatSignalPrice(researchResult.stopLoss),
+              label = if (det?.tp1Hit == true) "SL (BE)" else "STOP LOSS",
+              value = formatSignalPrice(displaySl),
               color = AimitColors.CrimsonBear,
             )
-            TradeLevelItem(
-              label = if (plan != null) "T1" else "TARGET",
-              value = formatSignalPrice(researchResult.targetPrice),
-              color = AimitColors.EmeraldBull,
-            )
-            if (plan != null) {
+            if (displayTp1 != null) {
               TradeLevelItem(
-                label = "T2",
-                value = formatSignalPrice(plan.target2),
+                label = "TP1 (1R→BE)",
+                value = formatSignalPrice(displayTp1),
                 color = AimitColors.EmeraldBull,
               )
+            }
+            if (displayTp2 != null) {
               TradeLevelItem(
-                label = "T3 RUN",
-                value = formatSignalPrice(plan.target3Runner),
-                color = AimitColors.CyanAccent,
+                label = "TP2 (3R)",
+                value = formatSignalPrice(displayTp2),
+                color = AimitColors.EmeraldBull,
               )
             }
           }
@@ -348,7 +393,7 @@ fun ResearchResultCard(
           }
         }
 
-        if (onExecuteSignalClick != null) {
+        if (researchResult.action != ResearchSignalAction.WAIT && onExecuteSignalClick != null) {
           Spacer(modifier = Modifier.height(10.dp))
           Button(
             onClick = onExecuteSignalClick,
@@ -515,6 +560,116 @@ private fun DbMetricPill(label: String, value: String) {
       style = MaterialTheme.typography.labelSmall,
       color = AimitColors.TextMuted,
     )
+  }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun BigMoveChecklistStrip(
+  checklist: StrategyChecklist,
+  stage: DetectorStage,
+  signalsToday: Int,
+  maxSignalsPerDay: Int,
+  consecSl: Int,
+  maxConsecSl: Int,
+  isDailyLocked: Boolean,
+  cvdCoveragePct: Int,
+  cvdZ: Double,
+  obFvgOverlap: Boolean,
+) {
+  val monoFont = LocalMonoFontFamily.current
+  val items =
+    listOf(
+      "Sweep" to checklist.sweep,
+      "CHoCH" to checklist.structureBreak,
+      "Disp" to checklist.displacement,
+      "FVG" to checklist.fvg,
+      "CVD" to checklist.cvd,
+      "15m" to checklist.htfBias,
+      "Sess" to checklist.session,
+    )
+
+  Column(
+    modifier =
+      Modifier.fillMaxWidth()
+        .background(AimitColors.ObsidianVoid.copy(alpha = 0.65f), RoundedCornerShape(8.dp))
+        .border(1.dp, AimitColors.TerminalBorder, RoundedCornerShape(8.dp))
+        .padding(horizontal = 10.dp, vertical = 8.dp)
+        .testTag("big_move_checklist_strip"),
+    verticalArrangement = Arrangement.spacedBy(6.dp),
+  ) {
+    Row(
+      modifier = Modifier.fillMaxWidth(),
+      horizontalArrangement = Arrangement.SpaceBetween,
+      verticalAlignment = Alignment.CenterVertically,
+    ) {
+      Text(
+        text = "BIG-MOVE 7-CHECK GATE (${checklist.passedCount}/7) • ${stage.label}",
+        fontFamily = monoFont,
+        fontSize = 9.sp,
+        fontWeight = FontWeight.Bold,
+        color = if (checklist.allPassed) AimitColors.EmeraldBull else AimitColors.CyanAccent,
+      )
+      if (obFvgOverlap) {
+        Text(
+          text = "OB+FVG",
+          fontFamily = monoFont,
+          fontSize = 9.sp,
+          fontWeight = FontWeight.Bold,
+          color = AimitColors.AmberWait,
+        )
+      }
+    }
+
+    FlowRow(
+      horizontalArrangement = Arrangement.spacedBy(5.dp),
+      verticalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+      items.forEach { (label, passed) ->
+        val pillColor = if (passed) AimitColors.EmeraldBull else AimitColors.TextMuted
+        Box(
+          modifier =
+            Modifier.background(
+                color = if (passed) pillColor.copy(alpha = 0.14f) else AimitColors.TerminalSurfaceElevated,
+                shape = RoundedCornerShape(5.dp),
+              )
+              .border(
+                width = 1.dp,
+                color = if (passed) pillColor.copy(alpha = 0.55f) else AimitColors.TerminalBorder,
+                shape = RoundedCornerShape(5.dp),
+              )
+              .padding(horizontal = 6.dp, vertical = 3.dp)
+        ) {
+          Text(
+            text = "${if (passed) "✓" else "•"} $label",
+            fontFamily = monoFont,
+            fontSize = 9.sp,
+            fontWeight = if (passed) FontWeight.Bold else FontWeight.Medium,
+            color = pillColor,
+          )
+        }
+      }
+    }
+
+    Row(
+      modifier = Modifier.fillMaxWidth(),
+      horizontalArrangement = Arrangement.SpaceBetween,
+      verticalAlignment = Alignment.CenterVertically,
+    ) {
+      Text(
+        text = "TickCVD: ${cvdCoveragePct}% cov • Z=${formatScore(cvdZ)}",
+        fontFamily = monoFont,
+        fontSize = 9.sp,
+        color = if (cvdCoveragePct > 0) AimitColors.CyanAccent else AimitColors.TextMuted,
+      )
+      Text(
+        text = "Daily: Sig $signalsToday/$maxSignalsPerDay • SL $consecSl/$maxConsecSl${if (isDailyLocked) " [LOCKED]" else ""}",
+        fontFamily = monoFont,
+        fontSize = 9.sp,
+        fontWeight = if (isDailyLocked) FontWeight.Bold else FontWeight.Normal,
+        color = if (isDailyLocked) AimitColors.CrimsonBear else AimitColors.TextSecondary,
+      )
+    }
   }
 }
 

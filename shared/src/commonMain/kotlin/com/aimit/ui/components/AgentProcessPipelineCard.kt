@@ -96,7 +96,7 @@ fun AgentProcessPipelineCard(
               color = AimitColors.TextPrimary,
             )
             Text(
-              text = "SMC + OrderFlow + Multi-MA + Pivots + RSI + MACD + MTF (5m & 15m)",
+              text = "Big-Move 7-Check Pipeline • TickCVD + Causal 15m + OB Retest (1:3 R:R)",
               fontFamily = monoFont,
               fontSize = 10.sp,
               color = AimitColors.TextMuted,
@@ -159,6 +159,47 @@ fun AgentProcessPipelineCard(
       Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         latestSignal.agentVotes.forEachIndexed { index, vote ->
           AgentPipelineStepRow(stepNumber = index + 1, vote = vote)
+        }
+      }
+
+      // 2b. Big-Move Causal Telemetry (Wilder ATR, TickCVD Coverage, 15m Bias, Discipline)
+      latestSignal.detectorState?.let { det ->
+        Row(
+          modifier =
+            Modifier.fillMaxWidth()
+              .background(AimitColors.TerminalSurfaceElevated, RoundedCornerShape(8.dp))
+              .border(1.dp, AimitColors.TerminalBorder, RoundedCornerShape(8.dp))
+              .padding(8.dp),
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          IndicatorCell(
+            label = "Wilder ATR(14)",
+            value = TechnicalIndicatorEngine.format2(det.atrWilder),
+            color = AimitColors.CyanAccent,
+            modifier = Modifier.weight(1f),
+          )
+          IndicatorCell(
+            label = "TickCVD / Z",
+            value = "${det.cvdCoveragePct}% (${TechnicalIndicatorEngine.format2(det.cvdZ)})",
+            color = if (det.checklist.cvd) AimitColors.EmeraldBull else AimitColors.TextSecondary,
+            modifier = Modifier.weight(1.1f),
+          )
+          IndicatorCell(
+            label = "15m Causal Bias",
+            value =
+              when {
+                det.htfBiasValue > 0 -> "BULL (+1)"
+                det.htfBiasValue < 0 -> "BEAR (-1)"
+                else -> "NEUTRAL (0)"
+              },
+            color =
+              when {
+                det.htfBiasValue > 0 -> AimitColors.EmeraldBull
+                det.htfBiasValue < 0 -> AimitColors.CrimsonBear
+                else -> AimitColors.TextMuted
+              },
+            modifier = Modifier.weight(1f),
+          )
         }
       }
 

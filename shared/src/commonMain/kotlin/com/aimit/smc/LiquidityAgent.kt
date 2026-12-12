@@ -7,7 +7,8 @@ import kotlin.math.roundToInt
 
 class LiquidityAgent(
   private val equalLevelToleranceRatio: Double = 0.0008, // 0.08%
-  private val swingLookback: Int = 2,
+  private val swingLookback: Int = 5,
+  private val sweepWindowBars: Int = 25,
 ) : SmcAgent {
   override val name: String = "LiquidityAgent"
 
@@ -16,7 +17,8 @@ class LiquidityAgent(
     timeframe: String,
     candles: List<CandlePoint>,
   ): List<AgentResultItem> {
-    if (candles.size < swingLookback * 2 + 3) return emptyList()
+    val effLookback = if (candles.size >= 20) swingLookback else minOf(swingLookback, 2)
+    if (candles.size < effLookback * 2 + 3) return emptyList()
 
     val now = currentTimeMillis()
     val results = mutableListOf<AgentResultItem>()
@@ -24,9 +26,9 @@ class LiquidityAgent(
     val swingHighs = mutableListOf<Pair<Int, CandlePoint>>()
     val swingLows = mutableListOf<Pair<Int, CandlePoint>>()
 
-    for (i in swingLookback until (candles.size - swingLookback)) {
-      if (isSwingHigh(candles, i)) swingHighs.add(i to candles[i])
-      if (isSwingLow(candles, i)) swingLows.add(i to candles[i])
+    for (i in effLookback until (candles.size - effLookback)) {
+      if (isSwingHigh(candles, i, effLookback)) swingHighs.add(i to candles[i])
+      if (isSwingLow(candles, i, effLookback)) swingLows.add(i to candles[i])
     }
 
     // Detect Equal Highs (BSL) and sweeps
@@ -57,7 +59,7 @@ class LiquidityAgent(
             priceLevel = level,
             zoneHigh = maxOf(prev.second.high, curr.second.high),
             zoneLow = minOf(prev.second.high, curr.second.high),
-            confidence = if (swept) 0.78 else 0.65,
+            confidence = if (swept) 0.80 else 0.65,
             status = status,
             candleTimestampMs = curr.second.timestampMs,
             summary = summary,
@@ -95,7 +97,7 @@ class LiquidityAgent(
             priceLevel = level,
             zoneHigh = maxOf(prev.second.low, curr.second.low),
             zoneLow = minOf(prev.second.low, curr.second.low),
-            confidence = if (swept) 0.78 else 0.65,
+            confidence = if (swept) 0.80 else 0.65,
             status = status,
             candleTimestampMs = curr.second.timestampMs,
             summary = summary,
@@ -105,54 +107,56 @@ class LiquidityAgent(
       }
     }
 
-    // Check most recent swing sweep even without equal highs/lows
-    val latestCandle = candles.last()
-    swingHighs.lastOrNull { it.first < candles.lastIndex }?.let { (_, swingHigh) ->
-      if (latestCandle.high > swingHigh.high && latestCandle.close < swingHigh.high) {
+    // Check recent sweeps within Python sweepWin (=25 bars) causally
+    val lastIdx = candles.lastIndex
+    val minSweepBar = (lastIdx - sweepWindowBars).coerceAtLeast(0)
+    for (j in minSweepBar..lastIdx) {
+      val bar = candles[j]
+      val priorSwingHigh = swingHighs.lastOrNull { it.first + effLookback <= j }?.second
+      if (priorSwingHigh != null && bar.high > priorSwingHigh.high && bar.close < priorSwingHigh.high) {
         results.add(
           AgentResultItem(
-            resultId = "${name}_${token}_${timeframe}_BSL_SWEEP_${latestCandle.timestampMs}",
+            resultId = "${name}_${token}_${timeframe}_BSL_SWEEP_${bar.timestampMs}",
             agentName = name,
             token = token,
             timeframe = timeframe,
             zoneType = SmcZoneType.BSL,
             direction = SmcDirection.BEARISH,
-            priceLevel = swingHigh.high,
-            zoneHigh = latestCandle.high,
-            zoneLow = swingHigh.high,
-            confidence = 0.80,
+            priceLevel = priorSwingHigh.high,
+            zoneHigh = bar.high,
+            zoneLow = priorSwingHigh.high,
+            confidence = 0.84,
             status = ZoneStatus.ACTIVE,
-            candleTimestampMs = latestCandle.timestampMs,
-            summary = "Bearish BSL Sweep above ${format2(swingHigh.high)}",
+            candleTimestampMs = bar.timestampMs,
+            summary = "Bearish BSL Sweep above ${format2(priorSwingHigh.high)} (swingLen=$effLookback)",
             createdAt = now,
           )
         )
       }
-    }
-
-    swingLows.lastOrNull { it.first < candles.lastIndex }?.let { (_, swingLow) ->
-      if (latestCandle.low < swingLow.low && latestCandle.close > swingLow.low) {
+      val priorSwingLow = swingLows.lastOrNull { it.first + effLookback <= j }?.second
+      if (priorSwingLow != null && bar.low < priorSwingLow.low && bar.close > priorSwingLow.low) {
         results.add(
           AgentResultItem(
-            resultId = "${name}_${token}_${timeframe}_SSL_SWEEP_${latestCandle.timestampMs}",
+            resultId = "${name}_${token}_${timeframe}_SSL_SWEEP_${bar.timestampMs}",
             agentName = name,
             token = token,
             timeframe = timeframe,
             zoneType = SmcZoneType.SSL,
             direction = SmcDirection.BULLISH,
-            priceLevel = swingLow.low,
-            zoneHigh = swingLow.low,
-            zoneLow = latestCandle.low,
-            confidence = 0.80,
+            priceLevel = priorSwingLow.low,
+            zoneHigh = priorSwingLow.low,
+            zoneLow = bar.low,
+            confidence = 0.84,
             status = ZoneStatus.ACTIVE,
-            candleTimestampMs = latestCandle.timestampMs,
-            summary = "Bullish SSL Sweep below ${format2(swingLow.low)}",
+            candleTimestampMs = bar.timestampMs,
+            summary = "Bullish SSL Sweep below ${format2(priorSwingLow.low)} (swingLen=$effLookback)",
             createdAt = now,
           )
         )
       }
     }
 
+    val latestCandle = candles.last()
     val (trapType, trapLevel) = TechnicalIndicatorEngine.detectTrapAndSlHunt(candles)
     if (trapType != TrapType.NONE && trapLevel != null) {
       val trapDir =
@@ -168,7 +172,7 @@ class LiquidityAgent(
           priceLevel = trapLevel,
           zoneHigh = maxOf(trapLevel, latestCandle.high),
           zoneLow = minOf(trapLevel, latestCandle.low),
-          confidence = 0.84,
+          confidence = 0.85,
           status = ZoneStatus.ACTIVE,
           candleTimestampMs = latestCandle.timestampMs,
           summary = "${trapType.label} near ${format2(trapLevel)}",
@@ -180,18 +184,18 @@ class LiquidityAgent(
     return results.distinctBy { it.resultId }.sortedByDescending { it.candleTimestampMs }.take(22)
   }
 
-  private fun isSwingHigh(candles: List<CandlePoint>, idx: Int): Boolean {
+  private fun isSwingHigh(candles: List<CandlePoint>, idx: Int, lookback: Int): Boolean {
     val candidate = candles[idx].high
-    for (offset in 1..swingLookback) {
+    for (offset in 1..lookback) {
       if (candidate <= candles[idx - offset].high) return false
       if (candidate < candles[idx + offset].high) return false
     }
     return true
   }
 
-  private fun isSwingLow(candles: List<CandlePoint>, idx: Int): Boolean {
+  private fun isSwingLow(candles: List<CandlePoint>, idx: Int, lookback: Int): Boolean {
     val candidate = candles[idx].low
-    for (offset in 1..swingLookback) {
+    for (offset in 1..lookback) {
       if (candidate >= candles[idx - offset].low) return false
       if (candidate > candles[idx + offset].low) return false
     }

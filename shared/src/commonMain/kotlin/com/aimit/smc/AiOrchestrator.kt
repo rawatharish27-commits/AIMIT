@@ -5,7 +5,6 @@ import com.aimit.domain.model.CandlePoint
 import com.aimit.domain.model.InstrumentItem
 import com.aimit.domain.model.ResearchSignalAction
 import com.aimit.network.LiveMarketTick
-import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -27,20 +26,28 @@ class AiOrchestrator(
   companion object {
     private val AGENT_WEIGHTS =
       mapOf(
+        "LiquidityAgent" to 1.25,
         "StructureAgent" to 1.30,
-        "OrderBlockAgent" to 1.15,
-        "OrderFlowAgent" to 1.15,
-        "LiquidityAgent" to 1.10,
-        "FvgAgent" to 1.00,
-        "RegimeAgent" to 0.90,
-        "SessionVwapAgent" to 0.85,
+        "RegimeAgent" to 1.00,
+        "FvgAgent" to 1.05,
+        "OrderFlowAgent" to 1.20,
+        "SessionVwapAgent" to 1.15,
+        "OrderBlockAgent" to 1.25,
       )
   }
 
   /**
-   * Full Cyclical Multi-Agent + Multi-Timeframe (1m/5m/15m/1h/1d) +
-   * Coupled StopLossTargetEngine + Options & Greeks + Walk-Forward Accuracy evaluation.
-   * Ensures 5m and 15m never show contradicting BUY vs SELL trades.
+   * Full Causal Multi-Agent Big-Move Pipeline (Python Strategy Parity):
+   *   1. LiquidityAgent  -> SSL / BSL Sweep (`swingLen = 5`, `sweepWin = 25`)
+   *   2. StructureAgent  -> CHoCH / BOS after sweep
+   *   3. RegimeAgent     -> Wilder ATR(14) + Displacement (`body >= 1.3 ATR`, `bodyRatio >= 0.6`)
+   *   4. FvgAgent        -> 3-candle FVG & OB/FVG Overlap confluence
+   *   5. OrderFlowAgent  -> Tick-Level + Proxy CVD (`cvdLen = 12`, `ema = 24`, `cvd_z`), Depth & OI
+   *   6. SessionVwapAgent-> Causal 15m HTF Pivot Bias (`+1/-1/0`) + VWAP/RSI/MACD
+   *   7. OrderBlockAgent -> OB Retest Entry Zone `[zlo..zhi]`, Space/Opp-OB Gates & Daily Lock
+   *
+   * Foolproof execution gate: `BUY`/`SELL` fires ONLY on `ENTRY` / `TAKE_PROFIT_WARNING`
+   * after an OB retest passes all 7 checkpoints and risk/space/daily gates.
    */
   fun evaluate(
     token: String,
@@ -56,27 +63,36 @@ class AiOrchestrator(
     instrumentType: String = "",
     candlesByTimeframe: Map<String, List<CandlePoint>> = emptyMap(),
     availableDerivatives: List<InstrumentItem> = emptyList(),
+    realTickDeltas: List<Double?>? = null,
+    enforceSessionFilter: Boolean = true,
   ): OrchestratorOutput {
+    val now = currentTimeMillis()
     if (candles.isEmpty()) {
-      return evaluateSingleTimeframe(
-        token = token,
-        symbol = symbol,
-        timeframe = timeframe,
-        candles = candles,
-        latestTick = latestTick,
-        previousOpenInterest = previousOpenInterest,
+      return OrchestratorOutput(
+        agentResults = emptyList(),
+        researchSignal =
+          ResearchSignal(
+            signalId = "SIG_${token}_${timeframe}_0",
+            token = token,
+            symbol = symbol,
+            timeframe = timeframe,
+            action = ResearchSignalAction.WAIT,
+            confidencePct = 0,
+            bullishScore = 0.0,
+            bearishScore = 0.0,
+            regime = MarketRegime.RANGING,
+            entryPrice = 0.0,
+            stopLoss = null,
+            targetPrice = null,
+            activeAgentsCount = 0,
+            conflictSummary = "No candle data",
+            rationale = "Awaiting real historical or live candles for $symbol before running 7-agent Big-Move orchestration.",
+            candleTimestampMs = 0L,
+            createdAt = now,
+            detectorState = DetectorStateSnapshot(reason = "No candles available"),
+          ),
       )
     }
-
-    val primaryOut =
-      evaluateSingleTimeframe(
-        token = token,
-        symbol = symbol,
-        timeframe = timeframe,
-        candles = candles,
-        latestTick = latestTick,
-        previousOpenInterest = previousOpenInterest,
-      )
 
     val tfLower = timeframe.lowercase()
     val resolved5m =
@@ -95,95 +111,360 @@ class AiOrchestrator(
         else -> emptyList()
       }
 
-    val eval5m =
-      when {
-        tfLower == "5m" -> primaryOut.researchSignal
-        resolved5m.size >= 10 ->
-          evaluateSingleTimeframe(token, symbol, "5m", resolved5m, latestTick, previousOpenInterest)
-            .researchSignal
-        else -> null
+    // 1. Run single-pass O(N) causal Big-Move Detector
+    val params =
+      BigMoveDetectorEngine.DetectorParams.forMarket(
+        exchangeSegment = exchangeSegment,
+        timeframe = timeframe,
+        enforceSessionFilter = enforceSessionFilter,
+      )
+    val eval =
+      BigMoveDetectorEngine.evaluate(
+        candles = candles,
+        params = params,
+        realTickDeltas = realTickDeltas,
+        externalHtf15mCandles = resolved15m.takeIf { it.isNotEmpty() },
+        timeframe = timeframe,
+      )
+    val det = eval.snapshot
+    val ind = eval.indicators
+    val cl = det.checklist
+
+    // 2. Run all 7 underlying SMC / OrderFlow / Indicator agents
+    val snap = TechnicalIndicatorEngine.computeSnapshot(candles, latestTick, previousOpenInterest)
+    val structureResults = structureAgent.analyze(token, timeframe, candles)
+    val fvgResults = fvgAgent.analyze(token, timeframe, candles)
+    val liquidityResults = liquidityAgent.analyze(token, timeframe, candles)
+    val rawOrderBlockResults = orderBlockAgent.analyze(token, timeframe, candles)
+    val regimeAssessment = regimeAgent.assess(token, timeframe, candles)
+    val regimeResults = regimeAssessment?.let { listOf(it.resultItem) } ?: emptyList()
+    val orderFlowResults =
+      orderFlowAgent.analyzeWithTick(
+        token = token,
+        timeframe = timeframe,
+        candles = candles,
+        latestTick = latestTick,
+        previousOpenInterest = previousOpenInterest,
+        realTickDeltas = realTickDeltas,
+      )
+    val vwapResults = sessionVwapAgent.analyze(token, timeframe, candles)
+
+    val latestCandle = candles.last()
+    val setupObZoneItem =
+      eval.activeSetupZone?.let { (zlo, zhi) ->
+        val dir = det.direction ?: ResearchSignalAction.BUY
+        val smcDir = if (dir == ResearchSignalAction.BUY) SmcDirection.BULLISH else SmcDirection.BEARISH
+        val zoneType = if (dir == ResearchSignalAction.BUY) SmcZoneType.BULLISH_OB else SmcZoneType.BEARISH_OB
+        AgentResultItem(
+          resultId = "BigMoveOB_${token}_${timeframe}_${latestCandle.timestampMs}",
+          agentName = orderBlockAgent.name,
+          token = token,
+          timeframe = timeframe,
+          zoneType = zoneType,
+          direction = smcDir,
+          priceLevel = (zlo + zhi) * 0.5,
+          zoneHigh = zhi,
+          zoneLow = zlo,
+          confidence = (det.confidencePct / 100.0).coerceIn(0.60, 0.99),
+          status = ZoneStatus.ACTIVE,
+          candleTimestampMs = latestCandle.timestampMs,
+          summary =
+            "${det.stage.label}: ${dir.label} OB Zone [${format2(zlo)}–${format2(zhi)}]" +
+              if (det.obFvgOverlap) " + FVG Overlap" else "",
+          createdAt = now,
+        )
       }
 
-    val eval15m =
+    val orderBlockResults =
+      if (setupObZoneItem != null) listOf(setupObZoneItem) + rawOrderBlockResults
+      else rawOrderBlockResults
+
+    val allResults =
+      (structureResults +
+          fvgResults +
+          liquidityResults +
+          orderBlockResults +
+          regimeResults +
+          orderFlowResults +
+          vwapResults)
+        .sortedByDescending { it.candleTimestampMs }
+
+    val detSmcDir =
+      when (det.direction) {
+        ResearchSignalAction.BUY -> SmcDirection.BULLISH
+        ResearchSignalAction.SELL -> SmcDirection.BEARISH
+        else -> SmcDirection.NEUTRAL
+      }
+    val htfSmcDir =
       when {
-        tfLower == "15m" -> primaryOut.researchSignal
-        resolved15m.size >= 10 ->
-          evaluateSingleTimeframe(token, symbol, "15m", resolved15m, latestTick, previousOpenInterest)
-            .researchSignal
-        else -> null
+        det.htfBiasValue > 0 -> SmcDirection.BULLISH
+        det.htfBiasValue < 0 -> SmcDirection.BEARISH
+        else -> SmcDirection.NEUTRAL
+      }
+    val cvdLastIdx = (ind.cvdUp.size - 1).coerceAtLeast(0)
+    val cvdSmcDir =
+      when {
+        ind.cvdUp.getOrNull(cvdLastIdx) == true -> SmcDirection.BULLISH
+        ind.cvdDn.getOrNull(cvdLastIdx) == true -> SmcDirection.BEARISH
+        else -> orderFlowResults.firstOrNull()?.direction ?: SmcDirection.NEUTRAL
       }
 
-    val tf5mAction = eval5m?.action ?: primaryOut.researchSignal.action
-    val tf15mAction = eval15m?.action ?: primaryOut.researchSignal.action
+    fun checkTag(ok: Boolean): String = if (ok) "PASS" else "WAIT"
 
-    val snap = primaryOut.researchSignal.technicalSnapshot
-    val resampledTrend =
-      if (eval15m == null && resolved15m.size >= 3) {
-        val htfSnap = TechnicalIndicatorEngine.computeSnapshot(resolved15m)
+    // 3. Build 7 Agent Vote Summaries strictly aligned to the 7 Python Strategy Checkpoints
+    val votes =
+      listOf(
+        AgentVoteSummary(
+          agentName = liquidityAgent.name,
+          direction =
+            if (cl.sweep && detSmcDir != SmcDirection.NEUTRAL) detSmcDir
+            else liquidityResults.firstOrNull { it.status == ZoneStatus.ACTIVE }?.direction ?: SmcDirection.NEUTRAL,
+          confidence = if (cl.sweep) 0.88 else (liquidityResults.firstOrNull()?.confidence ?: 0.0),
+          weight = AGENT_WEIGHTS[liquidityAgent.name] ?: 1.25,
+          summary =
+            if (cl.sweep) "Checkpoint 1 [PASS]: ${det.direction?.label ?: ""} Liquidity Sweep confirmed"
+            else (liquidityResults.firstOrNull()?.summary ?: "Checkpoint 1 [WAIT]: Scanning SSL/BSL pools (swingLen=${params.swingLen})"),
+          processDetail = "1. Liquidity Sweep (SSL/BSL stop-run within ${params.sweepWin} bars)",
+          metricsAnalyzed =
+            listOf(
+              "1.Sweep: ${checkTag(cl.sweep)}",
+              "Pools: ${liquidityResults.size}",
+              "Trap: ${snap.trapType.label}",
+            ),
+        ),
+        AgentVoteSummary(
+          agentName = structureAgent.name,
+          direction =
+            if (cl.structureBreak && detSmcDir != SmcDirection.NEUTRAL) detSmcDir
+            else structureResults.firstOrNull { it.status == ZoneStatus.ACTIVE }?.direction ?: SmcDirection.NEUTRAL,
+          confidence = if (cl.structureBreak) 0.90 else (structureResults.firstOrNull()?.confidence ?: 0.0),
+          weight = AGENT_WEIGHTS[structureAgent.name] ?: 1.30,
+          summary =
+            if (cl.structureBreak) "Checkpoint 2 [PASS]: Post-sweep CHoCH/BOS structural break confirmed"
+            else (structureResults.firstOrNull()?.summary ?: "Checkpoint 2 [WAIT]: Awaiting CHoCH/BOS close beyond swing"),
+          processDetail = "2. Market Structure (CHoCH / BOS after sweep + ${snap.priceActionPattern})",
+          metricsAnalyzed =
+            listOf(
+              "2.Break: ${checkTag(cl.structureBreak)}",
+              "Seq: ${snap.structureSequence.takeLast(4).joinToString("→") { it.label }.ifBlank { "--" }}",
+            ),
+        ),
+        AgentVoteSummary(
+          agentName = regimeAgent.name,
+          direction =
+            if (cl.displacement && detSmcDir != SmcDirection.NEUTRAL) detSmcDir
+            else regimeResults.firstOrNull()?.direction ?: SmcDirection.NEUTRAL,
+          confidence = if (cl.displacement) 0.86 else (regimeResults.firstOrNull()?.confidence ?: 0.0),
+          weight = AGENT_WEIGHTS[regimeAgent.name] ?: 1.00,
+          summary =
+            if (cl.displacement) "Checkpoint 3 [PASS]: Displacement candle >= ${params.dispMult}x Wilder ATR (${format2(det.atrWilder)})"
+            else (regimeResults.firstOrNull()?.summary ?: "Checkpoint 3 [WAIT]: No >= ${params.dispMult}x ATR displacement in window"),
+          processDetail = "3. Displacement & Wilder ATR(${params.atrLen}) [body >= ${params.dispMult}x ATR, bodyRatio >= ${params.bodyRatio}]",
+          metricsAnalyzed =
+            listOf(
+              "3.Disp: ${checkTag(cl.displacement)}",
+              "W-ATR: ${format2(det.atrWilder)}",
+              "Regime: ${regimeAssessment?.regime?.label ?: "Ranging"}",
+            ),
+        ),
+        AgentVoteSummary(
+          agentName = fvgAgent.name,
+          direction =
+            if (cl.fvg && detSmcDir != SmcDirection.NEUTRAL) detSmcDir
+            else fvgResults.firstOrNull { it.status == ZoneStatus.ACTIVE }?.direction ?: SmcDirection.NEUTRAL,
+          confidence =
+            if (cl.fvg) (if (det.obFvgOverlap) 0.94 else 0.84)
+            else (fvgResults.firstOrNull()?.confidence ?: 0.0),
+          weight = AGENT_WEIGHTS[fvgAgent.name] ?: 1.05,
+          summary =
+            when {
+              cl.fvg && det.obFvgOverlap -> "Checkpoint 4 [PASS]: 3-candle FVG overlaps Order Block (+15% score)"
+              cl.fvg -> "Checkpoint 4 [PASS]: Displacement FVG imbalance confirmed"
+              else -> fvgResults.firstOrNull()?.summary ?: "Checkpoint 4 [WAIT]: No active FVG imbalance in displacement"
+            },
+          processDetail = "4. Fair Value Gap & OB+FVG Overlap confluence",
+          metricsAnalyzed =
+            listOf(
+              "4.FVG: ${checkTag(cl.fvg)}",
+              "Overlap: ${if (det.obFvgOverlap) "YES" else "NO"}",
+              "Active: ${fvgResults.count { it.status == ZoneStatus.ACTIVE }}",
+            ),
+        ),
+        AgentVoteSummary(
+          agentName = orderFlowAgent.name,
+          direction =
+            if (cl.cvd && detSmcDir != SmcDirection.NEUTRAL) detSmcDir
+            else cvdSmcDir,
+          confidence =
+            if (cl.cvd) 0.88
+            else (orderFlowResults.firstOrNull()?.confidence ?: 0.0),
+          weight = AGENT_WEIGHTS[orderFlowAgent.name] ?: 1.20,
+          summary =
+            orderFlowResults.firstOrNull()?.summary
+              ?: "Checkpoint 5 [${checkTag(cl.cvd)}]: TickCVD Cov ${det.cvdCoveragePct}% • cvd_z=${format2(det.cvdZ)}",
+          processDetail = "5. Tick-Level & Proxy CVD (${params.cvdLen}-bar & EMA-24), Z-score, Depth & OI",
+          metricsAnalyzed =
+            listOf(
+              "5.CVD: ${checkTag(cl.cvd)}",
+              "cvd_z: ${format2(det.cvdZ)}",
+              "TickCov: ${det.cvdCoveragePct}%",
+            ),
+        ),
+        AgentVoteSummary(
+          agentName = sessionVwapAgent.name,
+          direction =
+            if (htfSmcDir != SmcDirection.NEUTRAL) htfSmcDir
+            else vwapResults.firstOrNull()?.direction ?: SmcDirection.NEUTRAL,
+          confidence =
+            when {
+              cl.htfBias && htfSmcDir != SmcDirection.NEUTRAL -> 0.88
+              !cl.htfBias -> 0.82
+              else -> vwapResults.firstOrNull()?.confidence ?: 0.55
+            },
+          weight = AGENT_WEIGHTS[sessionVwapAgent.name] ?: 1.15,
+          summary =
+            when {
+              det.htfBiasValue > 0 -> "Checkpoint 6 [15m BULL +1]: Causal 15m HH+HL + VWAP ${format2(snap.vwap)}"
+              det.htfBiasValue < 0 -> "Checkpoint 6 [15m BEAR -1]: Causal 15m LH+LL + VWAP ${format2(snap.vwap)}"
+              else -> "Checkpoint 6 [15m NEUTRAL 0]: Does not block LTF setup • VWAP ${format2(snap.vwap)}"
+            },
+          processDetail = "6. Causal 15m HTF Pivot Bias (+1/-1/0) + Session VWAP, RSI(${snap.rsi14.roundToInt()}) & MACD",
+          metricsAnalyzed =
+            listOf(
+              "6.15mHTF: ${when { det.htfBiasValue > 0 -> "BULL(+1)"; det.htfBiasValue < 0 -> "BEAR(-1)"; else -> "NEUT(0)" }}",
+              "Gate: ${checkTag(cl.htfBias)}",
+              "RSI: ${snap.rsi14.roundToInt()}",
+            ),
+        ),
+        AgentVoteSummary(
+          agentName = orderBlockAgent.name,
+          direction =
+            if (det.stage in setOf(DetectorStage.ARMED, DetectorStage.ENTRY, DetectorStage.TAKE_PROFIT_WARNING) && detSmcDir != SmcDirection.NEUTRAL) {
+              detSmcDir
+            } else {
+              orderBlockResults.firstOrNull { it.status == ZoneStatus.ACTIVE }?.direction ?: SmcDirection.NEUTRAL
+            },
+          confidence =
+            when (det.stage) {
+              DetectorStage.ENTRY, DetectorStage.TAKE_PROFIT_WARNING -> (det.confidencePct / 100.0).coerceIn(0.65, 0.99)
+              DetectorStage.ARMED -> (det.confidencePct / 100.0).coerceIn(0.60, 0.95)
+              else -> orderBlockResults.firstOrNull()?.confidence ?: 0.0
+            },
+          weight = AGENT_WEIGHTS[orderBlockAgent.name] ?: 1.25,
+          summary =
+            when {
+              det.entryZoneLow != null && det.entryZoneHigh != null ->
+                "${det.stage.label}: OB Zone [${format2(det.entryZoneLow)}–${format2(det.entryZoneHigh)}] • Sig ${det.signalsToday}/${det.maxSignalsPerDay} • SL ${det.consecSl}/${det.maxConsecSl}"
+              else ->
+                "Checkpoint 7 [${checkTag(cl.session)}]: Fresh OBs=${det.freshObCount} • Daily ${det.signalsToday}/${det.maxSignalsPerDay}, SL ${det.consecSl}/${det.maxConsecSl}"
+            },
+          processDetail = "7. OB Retest Entry Zone, Space >= 2R Gate, Opposing-OB Filter & Daily Discipline Lock",
+          metricsAnalyzed =
+            listOf(
+              "7.Session: ${checkTag(cl.session)}",
+              "Stage: ${det.stage.name}",
+              "Daily: ${det.signalsToday}/${det.maxSignalsPerDay}",
+            ),
+        ),
+      )
+
+    var bullishScore = 0.0
+    var bearishScore = 0.0
+    val bullishAgents = mutableListOf<String>()
+    val bearishAgents = mutableListOf<String>()
+    votes.forEach { v ->
+      when (v.direction) {
+        SmcDirection.BULLISH -> {
+          bullishScore += v.confidence * v.weight
+          bullishAgents.add(v.agentName.removeSuffix("Agent"))
+        }
+        SmcDirection.BEARISH -> {
+          bearishScore += v.confidence * v.weight
+          bearishAgents.add(v.agentName.removeSuffix("Agent"))
+        }
+        SmcDirection.NEUTRAL -> Unit
+      }
+    }
+
+    val regime = regimeAssessment?.regime ?: MarketRegime.RANGING
+    val activeAgentsCount = votes.count { it.confidence > 0.0 }
+    val conflictSummary =
+      when {
+        det.stage == DetectorStage.ENTRY || det.stage == DetectorStage.TAKE_PROFIT_WARNING ->
+          "7/7 Big-Move Confirmed (${det.direction?.label ?: ""}) • ${cl.passedCount}/7 Checks"
+        det.stage == DetectorStage.ARMED ->
+          "7/7 ARMED (${det.direction?.label ?: ""}) • Waiting OB Retest"
+        bullishAgents.isNotEmpty() && bearishAgents.isNotEmpty() ->
+          "Bull: ${bullishAgents.joinToString(", ")} vs Bear: ${bearishAgents.joinToString(", ")}"
+        bullishAgents.isNotEmpty() -> "Watching Bull (${cl.passedCount}/7): ${bullishAgents.joinToString(", ")}"
+        bearishAgents.isNotEmpty() -> "Watching Bear (${cl.passedCount}/7): ${bearishAgents.joinToString(", ")}"
+        else -> "Checklist ${cl.passedCount}/7 • ${det.stage.label}"
+      }
+
+    // 4. Determine strict Entry Action + External 15m MTF Safety Check
+    val entryPrice = latestTick?.lastTradedPrice ?: latestCandle.close
+    var finalAction =
+      when (det.stage) {
+        DetectorStage.ENTRY,
+        DetectorStage.TAKE_PROFIT_WARNING -> det.direction ?: ResearchSignalAction.WAIT
+        else -> ResearchSignalAction.WAIT
+      }
+
+    val causal15m = resolved15m.filter { it.timestampMs <= latestCandle.timestampMs }
+    val external15mBias =
+      if (causal15m.size >= 10 && tfLower != "15m") {
+        val htfSnap = TechnicalIndicatorEngine.computeSnapshot(causal15m.takeLast(80))
+        val firstOpen = causal15m.first().open
+        val lastClose = causal15m.last().close
         when {
-          htfSnap.ema9 > htfSnap.ema21 && resolved15m.last().close > resolved15m.first().open ->
-            ResearchSignalAction.BUY
-          htfSnap.ema9 < htfSnap.ema21 && resolved15m.last().close < resolved15m.first().open ->
-            ResearchSignalAction.SELL
+          htfSnap.ema9 > htfSnap.ema21 * 1.0015 &&
+            lastClose > firstOpen * 1.0015 &&
+            htfSnap.rsi14 >= 54.0 -> ResearchSignalAction.BUY
+          htfSnap.ema9 < htfSnap.ema21 * 0.9985 &&
+            lastClose < firstOpen * 0.9985 &&
+            htfSnap.rsi14 <= 46.0 -> ResearchSignalAction.SELL
           else -> ResearchSignalAction.WAIT
         }
       } else {
-        tf15mAction
+        ResearchSignalAction.WAIT
       }
 
-    val effective15mBias = if (eval15m != null) tf15mAction else resampledTrend
-    var finalSignal = primaryOut.researchSignal
-
-    val mtfStatus: MultiTimeframeStatus
-    if (eval5m != null && eval15m != null) {
-      mtfStatus =
-        when {
-          tf5mAction == ResearchSignalAction.BUY && tf15mAction == ResearchSignalAction.BUY ->
-            MultiTimeframeStatus.CONFIRMED_BULL
-          tf5mAction == ResearchSignalAction.SELL && tf15mAction == ResearchSignalAction.SELL ->
-            MultiTimeframeStatus.CONFIRMED_BEAR
-          else -> MultiTimeframeStatus.CONFLICT
-        }
-
-      if (finalSignal.action != ResearchSignalAction.WAIT && mtfStatus == MultiTimeframeStatus.CONFLICT) {
-        finalSignal =
-          finalSignal.copy(
-            action = ResearchSignalAction.WAIT,
-            confidencePct = min(finalSignal.confidencePct, 44),
-            stopLoss = null,
-            targetPrice = null,
-            rationale =
-              "MTF Conflict Blocked: 5m=${tf5mAction.label} vs 15m=${tf15mAction.label}. Both 5m and 15m must confirm the same direction before entry.",
-          )
+    val tf15mAction =
+      when {
+        det.htfBiasValue > 0 -> ResearchSignalAction.BUY
+        det.htfBiasValue < 0 -> ResearchSignalAction.SELL
+        else -> external15mBias
       }
-    } else if (
-      finalSignal.action != ResearchSignalAction.WAIT &&
-        effective15mBias != ResearchSignalAction.WAIT &&
-        effective15mBias != finalSignal.action
-    ) {
-      mtfStatus = MultiTimeframeStatus.CONFLICT
-      finalSignal =
-        finalSignal.copy(
-          action = ResearchSignalAction.WAIT,
-          confidencePct = min(finalSignal.confidencePct, 42),
-          stopLoss = null,
-          targetPrice = null,
-          rationale =
-            "HTF Bias Conflict: $timeframe=${finalSignal.action.label} opposes 15m bias=${effective15mBias.label}. Waiting for MTF sync.",
+    val tf5mAction = det.direction ?: finalAction
+
+    var mtfStatus: MultiTimeframeStatus =
+      when {
+        finalAction == ResearchSignalAction.BUY && tf15mAction == ResearchSignalAction.SELL -> MultiTimeframeStatus.CONFLICT
+        finalAction == ResearchSignalAction.SELL && tf15mAction == ResearchSignalAction.BUY -> MultiTimeframeStatus.CONFLICT
+        det.direction == ResearchSignalAction.BUY && tf15mAction == ResearchSignalAction.BUY -> MultiTimeframeStatus.CONFIRMED_BULL
+        det.direction == ResearchSignalAction.SELL && tf15mAction == ResearchSignalAction.SELL -> MultiTimeframeStatus.CONFIRMED_BEAR
+        det.htfBiasValue == 0 && resolved15m.size < 10 -> MultiTimeframeStatus.SINGLE_TF
+        finalAction == ResearchSignalAction.BUY -> MultiTimeframeStatus.CONFIRMED_BULL
+        finalAction == ResearchSignalAction.SELL -> MultiTimeframeStatus.CONFIRMED_BEAR
+        else -> MultiTimeframeStatus.SINGLE_TF
+      }
+
+    var finalRationale = det.reason.ifBlank { "Scanning structure for Sweep + CHoCH + OB Retest." }
+    var finalDetectorSnapshot = det
+
+    if (finalAction != ResearchSignalAction.WAIT && mtfStatus == MultiTimeframeStatus.CONFLICT) {
+      finalAction = ResearchSignalAction.WAIT
+      finalRationale =
+        "MTF Conflict Blocked: $timeframe=${det.direction?.label ?: "WAIT"} opposes 15m HTF bias=${tf15mAction.label}."
+      finalDetectorSnapshot =
+        det.copy(
+          stage = DetectorStage.NO_TRADE,
+          checklist = det.checklist.copy(htfBias = false),
+          reason = finalRationale,
         )
-    } else {
-      mtfStatus =
-        when {
-          finalSignal.action == ResearchSignalAction.BUY && effective15mBias == ResearchSignalAction.BUY ->
-            MultiTimeframeStatus.CONFIRMED_BULL
-          finalSignal.action == ResearchSignalAction.SELL && effective15mBias == ResearchSignalAction.SELL ->
-            MultiTimeframeStatus.CONFIRMED_BEAR
-          resolved15m.size < 10 -> MultiTimeframeStatus.SINGLE_TF
-          else -> MultiTimeframeStatus.INSUFFICIENT
-        }
     }
 
-    // Build Multi-Timeframe live summary matrix (1m / 5m / 15m / 1h / 1d)
+    // 5. Build MTF Matrix (1m / 5m / 15m / 1h / 1d)
     val allTfSources =
       linkedMapOf(
         "1m" to (candlesByTimeframe["1m"] ?: if (tfLower == "1m") candles else emptyList()),
@@ -212,11 +493,17 @@ class AiOrchestrator(
             }
           MtfTimeframeSummary(tfKey, list.size, bias, s.rsi14, trend)
         } else {
-          MtfTimeframeSummary(tfKey, list.size, ResearchSignalAction.WAIT, 50.0, if (list.isEmpty()) "No Data" else "Warmup")
+          MtfTimeframeSummary(
+            tfKey,
+            list.size,
+            ResearchSignalAction.WAIT,
+            50.0,
+            if (list.isEmpty()) "No Data" else "Warmup",
+          )
         }
       }
 
-    // Run real walk-forward backtest audit & calibrate confidence honestly
+    // 6. Reuse single-pass Detector evaluation for historical accuracy audit (O(N), zero extra loop)
     val backtestReport =
       if (includeBacktest && candles.size >= 32) {
         StrategyAccuracyValidator.validateOnHistory(
@@ -225,127 +512,158 @@ class AiOrchestrator(
           timeframe = timeframe,
           candles = candles,
           orchestrator = this,
+          exchangeSegment = exchangeSegment,
+          realTickDeltas = realTickDeltas,
+          htf15mCandles = resolved15m.takeIf { it.isNotEmpty() },
+          detectorResult = eval,
         )
       } else {
         BacktestAccuracyReport()
       }
 
-    val calibratedConfidence =
-      if (backtestReport.resolvedTrades >= 3 && finalSignal.action != ResearchSignalAction.WAIT) {
-        val blended = (finalSignal.confidencePct * 0.60 + backtestReport.historicalWinRatePct * 0.40)
-          .roundToInt()
-        if (backtestReport.historicalWinRatePct < 55) blended.coerceIn(45, 76)
-        else blended.coerceIn(55, 92)
-      } else if (finalSignal.action != ResearchSignalAction.WAIT) {
-        finalSignal.confidencePct.coerceAtMost(78)
-      } else {
-        finalSignal.confidencePct
+    val rawConfidence =
+      when {
+        candles.size < 10 -> 20
+        finalAction != ResearchSignalAction.WAIT -> det.confidencePct.coerceIn(58, 99)
+        finalDetectorSnapshot.stage == DetectorStage.ARMED -> det.confidencePct.coerceIn(55, 95)
+        finalDetectorSnapshot.stage == DetectorStage.WATCH ->
+          (35 + cl.passedCount * 4).coerceIn(35, 58)
+        else -> (20 + cl.passedCount * 4).coerceIn(20, 48)
       }
 
-    // Coupled Stop-Loss & Dynamic Big-Target Engine (uses 7-agent zones + HTF + Snapshots)
+    val calibratedConfidence =
+      if (backtestReport.resolvedTrades >= 3 && finalAction != ResearchSignalAction.WAIT) {
+        val blended = (rawConfidence * 0.65 + backtestReport.historicalWinRatePct * 0.35).roundToInt()
+        if (backtestReport.historicalWinRatePct < 45) blended.coerceIn(50, 78)
+        else blended.coerceIn(58, 96)
+      } else {
+        rawConfidence
+      }
+
+    // 7. Coupled SL/Target Engine synced directly to Big-Move Detector levels
     val slTargetPlan =
-      if (snap != null && finalSignal.action != ResearchSignalAction.WAIT) {
+      if (finalAction != ResearchSignalAction.WAIT) {
         StopLossTargetEngine.computePlan(
-          action = finalSignal.action,
-          entryPrice = finalSignal.entryPrice,
+          action = finalAction,
+          entryPrice = entryPrice,
           candles = candles,
-          agentResults = primaryOut.agentResults,
+          agentResults = allResults,
           snapshot = snap,
-          regime = finalSignal.regime,
+          regime = regime,
           mtfStatus = mtfStatus,
           htfCandles = resolved15m.takeIf { it.isNotEmpty() },
+          detectorState = finalDetectorSnapshot,
         )
-      } else null
+      } else {
+        null
+      }
 
     val assetClass = MarketAssetClass.infer(exchangeSegment, instrumentType, symbol)
     val optionsPlan =
-      if (snap != null && finalSignal.entryPrice > 0.0) {
+      if (entryPrice > 0.0) {
         OptionsDerivativesAnalyzer.evaluateOptionSetup(
           symbol = symbol,
           exchangeSegment = exchangeSegment,
-          action = finalSignal.action,
+          action = finalAction,
           confidencePct = calibratedConfidence,
-          spotPrice = finalSignal.entryPrice,
+          spotPrice = entryPrice,
           slTargetPlan = slTargetPlan,
           snapshot = snap,
-          regime = finalSignal.regime,
+          regime = regime,
           mtfStatus = mtfStatus,
           availableDerivatives = availableDerivatives,
         )
-      } else null
+      } else {
+        null
+      }
 
-    // If user is directly trading an Options contract and the Options Risk Gate rejects it -> enforce WAIT
     val isOptionContract =
       instrumentType.uppercase().startsWith("OPT") ||
         symbol.uppercase().endsWith("CE") ||
         symbol.uppercase().endsWith("PE")
-    if (isOptionContract && optionsPlan != null && !optionsPlan.isApprovedByAgents && finalSignal.action != ResearchSignalAction.WAIT) {
-      finalSignal =
-        finalSignal.copy(
-          action = ResearchSignalAction.WAIT,
-          confidencePct = min(calibratedConfidence, 45),
-          stopLoss = null,
-          targetPrice = null,
-          rationale = "Options Safety Gate: ${optionsPlan.cautionNote}",
-        )
+    if (
+      isOptionContract &&
+        optionsPlan != null &&
+        !optionsPlan.isApprovedByAgents &&
+        finalAction != ResearchSignalAction.WAIT
+    ) {
+      finalAction = ResearchSignalAction.WAIT
+      finalRationale = "Options Safety Gate: ${optionsPlan.cautionNote}"
+      finalDetectorSnapshot =
+        finalDetectorSnapshot.copy(stage = DetectorStage.NO_TRADE, reason = finalRationale)
     }
 
-    val finalSl = if (finalSignal.action != ResearchSignalAction.WAIT) slTargetPlan?.stopLoss ?: finalSignal.stopLoss else null
-    val finalTp = if (finalSignal.action != ResearchSignalAction.WAIT) slTargetPlan?.primaryTarget ?: finalSignal.targetPrice else null
+    val finalSl = if (finalAction != ResearchSignalAction.WAIT) slTargetPlan?.stopLoss ?: finalDetectorSnapshot.stopLoss else null
+    val finalTp = if (finalAction != ResearchSignalAction.WAIT) slTargetPlan?.primaryTarget ?: finalDetectorSnapshot.tp2 else null
 
     val reconfirmationSteps =
       buildList {
-        add("1. Data Cycle: ${candles.size} bars ($timeframe) + ${resolved15m.size} HTF bars (15m)")
-        add("2. 7-Agent Scan: ${finalSignal.activeAgentsCount}/7 active • ${finalSignal.conflictSummary}")
-        add("3. MTF Gate: ${mtfStatus.label} (5m=${tf5mAction.label}, 15m=${tf15mAction.label})")
+        add("1. Data & TickCVD: ${candles.size} bars ($timeframe) + ${resolved15m.size} HTF bars • TickCov ${det.cvdCoveragePct}% (cvd_z=${format2(det.cvdZ)})")
+        add("2. 7-Check Gate: Sweep=${checkTag(cl.sweep)} Break=${checkTag(cl.structureBreak)} Disp=${checkTag(cl.displacement)} FVG=${checkTag(cl.fvg)} CVD=${checkTag(cl.cvd)} 15m=${checkTag(cl.htfBias)} Sess=${checkTag(cl.session)}")
+        add("3. Stage Machine: ${finalDetectorSnapshot.stage.label} • Wilder ATR=${format2(det.atrWilder)} • Overlap=${det.obFvgOverlap}")
         if (slTargetPlan != null) {
-          add("4. SL/TP Engine: ${slTargetPlan.setupPatternTag} (R:R 1:${slTargetPlan.riskRewardRatio})")
+          add("4. Big-Move Risk: SL ${format2(slTargetPlan.stopLoss)} | TP1(1R→BE) ${format2(slTargetPlan.target1)} | TP2(3R) ${format2(slTargetPlan.target2)}")
+        } else if (finalDetectorSnapshot.stage == DetectorStage.ARMED && finalDetectorSnapshot.entryZoneLow != null && finalDetectorSnapshot.entryZoneHigh != null) {
+          add("4. Armed OB Zone: [${format2(finalDetectorSnapshot.entryZoneLow)} – ${format2(finalDetectorSnapshot.entryZoneHigh)}] • SL ${format2(finalDetectorSnapshot.stopLoss ?: 0.0)}")
         } else {
-          add("4. SL/TP Engine: Standing aside until structural invalidation aligns")
+          add("4. Daily Discipline: Signals ${det.signalsToday}/${det.maxSignalsPerDay} • Consec SL ${det.consecSl}/${det.maxConsecSl}${if (det.isDailyLocked) " [LOCKED]" else ""}")
         }
         if (optionsPlan != null) {
           add("5. Options Check: ${optionsPlan.contractSymbol} | Δ ${optionsPlan.delta} | ${if (optionsPlan.isApprovedByAgents) "APPROVED" else "GATED"}")
         }
         if (backtestReport.resolvedTrades > 0) {
-          add("6. Audit: ${backtestReport.wins}/${backtestReport.resolvedTrades} wins (${backtestReport.historicalWinRatePct}%)")
+          add("6. Audit: ${backtestReport.wins}/${backtestReport.resolvedTrades} wins (${backtestReport.historicalWinRatePct}%, PF ${backtestReport.profitFactor})")
         }
       }
 
     val updatedRationale =
       buildString {
-        append(finalSignal.rationale)
-        if (slTargetPlan?.isBigExpansionSetup == true) {
-          append(" • [${slTargetPlan.setupPatternTag} 1:${slTargetPlan.riskRewardRatio}]")
+        append(finalRationale)
+        if (finalAction != ResearchSignalAction.WAIT && slTargetPlan != null) {
+          append(" • [1:${slTargetPlan.riskRewardRatio} R:R]")
         }
-        if (snap != null) {
-          append(
-            " | RSI ${snap.rsi14.roundToInt()}, MACD ${TechnicalIndicatorEngine.format2(snap.macd.histogram)}, " +
-              "Struct ${snap.latestStructureTag.label}, PA ${snap.priceActionPattern}"
-          )
-          if (snap.trapType != TrapType.NONE) {
-            append(", ${snap.trapType.label}")
-          }
-        }
+        append(
+          " | Checks ${cl.passedCount}/7 | TickCVD ${det.cvdCoveragePct}% (Z=${format2(det.cvdZ)}) | " +
+            "W-ATR ${format2(det.atrWilder)} | RSI ${snap.rsi14.roundToInt()}"
+        )
       }
 
+    val signal =
+      ResearchSignal(
+        signalId = "SIG_${token}_${timeframe}_${latestCandle.timestampMs}",
+        token = token,
+        symbol = symbol,
+        timeframe = timeframe,
+        action = finalAction,
+        confidencePct = calibratedConfidence,
+        bullishScore = (bullishScore * 100.0).roundToInt() / 100.0,
+        bearishScore = (bearishScore * 100.0).roundToInt() / 100.0,
+        regime = regime,
+        entryPrice = entryPrice,
+        stopLoss = finalSl,
+        targetPrice = finalTp,
+        activeAgentsCount = activeAgentsCount,
+        conflictSummary = conflictSummary,
+        rationale = updatedRationale,
+        candleTimestampMs = latestCandle.timestampMs,
+        createdAt = now,
+        agentVotes = votes,
+        mtfStatus = mtfStatus,
+        tf5mAction = tf5mAction,
+        tf15mAction = tf15mAction,
+        backtestReport = backtestReport,
+        technicalSnapshot = snap,
+        slTargetPlan = if (finalAction != ResearchSignalAction.WAIT) slTargetPlan else null,
+        optionsPlan = optionsPlan,
+        mtfMatrix = mtfMatrix,
+        assetClass = assetClass,
+        reconfirmationSteps = reconfirmationSteps,
+        detectorState = finalDetectorSnapshot.copy(confidencePct = calibratedConfidence),
+      )
+
     return OrchestratorOutput(
-      agentResults = primaryOut.agentResults,
-      researchSignal =
-        finalSignal.copy(
-          confidencePct = calibratedConfidence,
-          stopLoss = finalSl,
-          targetPrice = finalTp,
-          rationale = updatedRationale,
-          mtfStatus = mtfStatus,
-          tf5mAction = tf5mAction,
-          tf15mAction = effective15mBias,
-          backtestReport = backtestReport,
-          slTargetPlan = if (finalSignal.action != ResearchSignalAction.WAIT) slTargetPlan else null,
-          optionsPlan = optionsPlan,
-          mtfMatrix = mtfMatrix,
-          assetClass = assetClass,
-          reconfirmationSteps = reconfirmationSteps,
-        ),
+      agentResults = allResults,
+      researchSignal = signal,
     )
   }
 
@@ -356,426 +674,28 @@ class AiOrchestrator(
     candles: List<CandlePoint>,
     latestTick: LiveMarketTick? = null,
     previousOpenInterest: Long = 0L,
+    exchangeSegment: String = "NSE",
+    realTickDeltas: List<Double?>? = null,
+    enforceSessionFilter: Boolean = true,
   ): OrchestratorOutput {
-    val now = currentTimeMillis()
-    if (candles.isEmpty()) {
-      return OrchestratorOutput(
-        agentResults = emptyList(),
-        researchSignal =
-          ResearchSignal(
-            signalId = "SIG_${token}_${timeframe}_0",
-            token = token,
-            symbol = symbol,
-            timeframe = timeframe,
-            action = ResearchSignalAction.WAIT,
-            confidencePct = 0,
-            bullishScore = 0.0,
-            bearishScore = 0.0,
-            regime = MarketRegime.RANGING,
-            entryPrice = 0.0,
-            stopLoss = null,
-            targetPrice = null,
-            activeAgentsCount = 0,
-            conflictSummary = "No candle data",
-            rationale = "Awaiting real historical or live candles for $symbol before running 7-agent orchestration.",
-            candleTimestampMs = 0L,
-            createdAt = now,
-          ),
-      )
-    }
-
-    val snap = TechnicalIndicatorEngine.computeSnapshot(candles, latestTick, previousOpenInterest)
-
-    val structureResults = structureAgent.analyze(token, timeframe, candles)
-    val fvgResults = fvgAgent.analyze(token, timeframe, candles)
-    val liquidityResults = liquidityAgent.analyze(token, timeframe, candles)
-    val orderBlockResults = orderBlockAgent.analyze(token, timeframe, candles)
-    val regimeAssessment = regimeAgent.assess(token, timeframe, candles)
-    val regimeResults = regimeAssessment?.let { listOf(it.resultItem) } ?: emptyList()
-    val orderFlowResults =
-      orderFlowAgent.analyzeWithTick(token, timeframe, candles, latestTick, previousOpenInterest)
-    val vwapResults = sessionVwapAgent.analyze(token, timeframe, candles)
-
-    val allResults =
-      (structureResults +
-          fvgResults +
-          liquidityResults +
-          orderBlockResults +
-          regimeResults +
-          orderFlowResults +
-          vwapResults)
-        .sortedByDescending { it.candleTimestampMs }
-
-    val perAgentSpecs =
-      listOf(
-        AgentEvalSpec(
-          agentName = structureAgent.name,
-          results = structureResults,
-          processDetail =
-            "Analyzes BOS, CHoCH, HH/HL/LH/LL swing legs & Price Action (${snap.priceActionPattern})",
-          metricsAnalyzed =
-            listOf(
-              "Seq: ${snap.structureSequence.takeLast(4).joinToString("→") { it.label }.ifBlank { "--" }}",
-              "PA: ${snap.priceActionPattern}",
-            ),
-        ),
-        AgentEvalSpec(
-          agentName = liquidityAgent.name,
-          results = liquidityResults,
-          processDetail =
-            "Scans Buy-Side (BSL) & Sell-Side (SSL) pools, EQH/EQL, Stop-Loss Hunts & Traps",
-          metricsAnalyzed =
-            listOf(
-              "Trap: ${snap.trapType.label}",
-              "Pools: ${liquidityResults.size}",
-            ),
-        ),
-        AgentEvalSpec(
-          agentName = fvgAgent.name,
-          results = fvgResults,
-          processDetail = "Detects 3-candle displacement Fair Value Gaps & mitigation status",
-          metricsAnalyzed =
-            listOf(
-              "Active FVG: ${fvgResults.count { it.status == ZoneStatus.ACTIVE }}",
-              "Mitigated: ${fvgResults.count { it.status == ZoneStatus.MITIGATED }}",
-            ),
-        ),
-        AgentEvalSpec(
-          agentName = orderBlockAgent.name,
-          results = orderBlockResults,
-          processDetail =
-            "Identifies institutional Order Blocks, EMA 9/21/50 & SMA 200 trend, Floor Pivots",
-          metricsAnalyzed =
-            listOf(
-              "EMA9/21: ${TechnicalIndicatorEngine.format2(snap.ema9)}/${TechnicalIndicatorEngine.format2(snap.ema21)}",
-              "Pivot P: ${TechnicalIndicatorEngine.format2(snap.pivots.pivot)}",
-            ),
-        ),
-        AgentEvalSpec(
-          agentName = orderFlowAgent.name,
-          results = orderFlowResults,
-          processDetail =
-            "Computes Volume Momentum (${((snap.volumeSpikeRatio * 10).roundToInt() / 10.0)}x), Delta, Best-5 Depth & OI Buildup",
-          metricsAnalyzed =
-            listOf(
-              "Delta: ${snap.deltaPct.roundToInt()}%",
-              "Depth: ${snap.marketDepthImbalancePct.roundToInt()}%",
-              "OI: ${snap.oiBuildup.label}",
-            ),
-        ),
-        AgentEvalSpec(
-          agentName = regimeAgent.name,
-          results = regimeResults,
-          processDetail =
-            "Classifies Trending/Ranging/High-Vol via Efficiency Ratio & ATR (${TechnicalIndicatorEngine.format2(snap.atr14)})",
-          metricsAnalyzed =
-            listOf(
-              "Regime: ${regimeAssessment?.regime?.label ?: "Ranging"}",
-              "ATR14: ${TechnicalIndicatorEngine.format2(snap.atr14)}",
-            ),
-        ),
-        AgentEvalSpec(
-          agentName = sessionVwapAgent.name,
-          results = vwapResults,
-          processDetail =
-            "Evaluates Session VWAP (±1σ), RSI(14)=${snap.rsi14.roundToInt()} & MACD(${TechnicalIndicatorEngine.format2(snap.macd.histogram)})",
-          metricsAnalyzed =
-            listOf(
-              "VWAP: ${TechnicalIndicatorEngine.format2(snap.vwap)}",
-              "RSI14: ${snap.rsi14.roundToInt()}",
-              "MACD: ${TechnicalIndicatorEngine.format2(snap.macd.histogram)}",
-            ),
-        ),
-      )
-
-    var bullishScore = 0.0
-    var bearishScore = 0.0
-    var bullishCount = 0
-    var bearishCount = 0
-    val bullishAgents = mutableListOf<String>()
-    val bearishAgents = mutableListOf<String>()
-    val votes = mutableListOf<AgentVoteSummary>()
-
-    perAgentSpecs.forEach { spec ->
-      val weight = AGENT_WEIGHTS[spec.agentName] ?: 1.0
-      val representative =
-        spec.results.firstOrNull { it.status == ZoneStatus.ACTIVE && it.direction != SmcDirection.NEUTRAL }
-          ?: spec.results.firstOrNull()
-
-      if (representative != null) {
-        votes.add(
-          AgentVoteSummary(
-            agentName = spec.agentName,
-            direction = representative.direction,
-            confidence = representative.confidence,
-            weight = weight,
-            summary = representative.summary,
-            processDetail = spec.processDetail,
-            metricsAnalyzed = spec.metricsAnalyzed,
-          )
-        )
-        when (representative.direction) {
-          SmcDirection.BULLISH -> {
-            bullishScore += representative.confidence * weight
-            bullishCount++
-            bullishAgents.add(spec.agentName.removeSuffix("Agent"))
-          }
-          SmcDirection.BEARISH -> {
-            bearishScore += representative.confidence * weight
-            bearishCount++
-            bearishAgents.add(spec.agentName.removeSuffix("Agent"))
-          }
-          SmcDirection.NEUTRAL -> Unit
-        }
-      } else {
-        votes.add(
-          AgentVoteSummary(
-            agentName = spec.agentName,
-            direction = SmcDirection.NEUTRAL,
-            confidence = 0.0,
-            weight = weight,
-            summary = "No active setup",
-            processDetail = spec.processDetail,
-            metricsAnalyzed = spec.metricsAnalyzed,
-          )
-        )
-      }
-    }
-
-    val regime = regimeAssessment?.regime ?: MarketRegime.RANGING
-    val totalDirectionalScore = bullishScore + bearishScore
-    val maxScore = max(bullishScore, bearishScore)
-    val minScore = min(bullishScore, bearishScore)
-    val conflictRatio = if (maxScore > 0.0) minScore / maxScore else 1.0
-    val netMargin =
-      if (totalDirectionalScore > 0.0) abs(bullishScore - bearishScore) / totalDirectionalScore
-      else 0.0
-
-    val requiredNetMargin =
-      when (regime) {
-        MarketRegime.TRENDING_UP,
-        MarketRegime.TRENDING_DOWN -> 0.28
-        MarketRegime.RANGING -> 0.38
-        MarketRegime.HIGH_VOLATILITY -> 0.45
-      }
-
-    val latestCandle = candles.last()
-    val entryPrice = latestTick?.lastTradedPrice ?: latestCandle.close
-    val atrEstimate = estimateAtr(candles)
-
-    val activeAgentsCount = votes.count { it.confidence > 0.0 }
-    val conflictSummary =
-      when {
-        bullishAgents.isNotEmpty() && bearishAgents.isNotEmpty() ->
-          "Bullish: ${bullishAgents.joinToString(", ")} vs Bearish: ${bearishAgents.joinToString(", ")}"
-        bullishAgents.isNotEmpty() -> "Aligned Bullish: ${bullishAgents.joinToString(", ")}"
-        bearishAgents.isNotEmpty() -> "Aligned Bearish: ${bearishAgents.joinToString(", ")}"
-        else -> "All 7 agents neutral"
-      }
-
-    val hasStrongConflict = conflictRatio >= 0.55 && bullishCount >= 2 && bearishCount >= 2
-    val bullTrapBlocked = snap.trapType == TrapType.BULL_TRAP
-    val bearTrapBlocked = snap.trapType == TrapType.BEAR_TRAP
-
-    val (action, confidencePct, stopLoss, targetPrice, rationale) =
-      when {
-        candles.size < 10 ->
-          SignalDecision(
-            action = ResearchSignalAction.WAIT,
-            confidencePct = 20,
-            stopLoss = null,
-            targetPrice = null,
-            rationale = "Insufficient candles (${candles.size}/10 minimum) for multi-agent confirmation.",
-          )
-        hasStrongConflict ->
-          SignalDecision(
-            action = ResearchSignalAction.WAIT,
-            confidencePct = ((1.0 - conflictRatio) * 100.0).roundToInt().coerceIn(25, 52),
-            stopLoss = null,
-            targetPrice = null,
-            rationale = "Conflict detected ($conflictSummary) in ${regime.label} regime. Standing aside.",
-          )
-        bullishScore > bearishScore && bullishCount >= 3 && netMargin >= requiredNetMargin -> {
-          if (bullTrapBlocked) {
-            SignalDecision(
-              action = ResearchSignalAction.WAIT,
-              confidencePct = 42,
-              stopLoss = null,
-              targetPrice = null,
-              rationale = "Bull Trap / BSL SL-Hunt detected near ${TechnicalIndicatorEngine.format2(snap.trapLevel ?: entryPrice)}. Avoiding false breakout BUY.",
-            )
-          } else {
-            val conf =
-              (52.0 + netMargin * 28.0 + (bullishCount / 7.0) * 12.0)
-                .roundToInt()
-                .coerceIn(58, 90)
-            val structuralStop =
-              findBullishStop(
-                entryPrice = entryPrice,
-                atr = atrEstimate,
-                candles = candles,
-                results = allResults,
-              )
-            val risk = max(entryPrice - structuralStop, atrEstimate * 0.8)
-            val target = entryPrice + risk * 2.0
-            SignalDecision(
-              action = ResearchSignalAction.BUY,
-              confidencePct = conf,
-              stopLoss = structuralStop,
-              targetPrice = target,
-              rationale =
-                "$bullishCount/7 agents aligned Bullish (${bullishAgents.joinToString(", ")}) in ${regime.label} regime.",
-            )
-          }
-        }
-        bearishScore > bullishScore && bearishCount >= 3 && netMargin >= requiredNetMargin -> {
-          if (bearTrapBlocked) {
-            SignalDecision(
-              action = ResearchSignalAction.WAIT,
-              confidencePct = 42,
-              stopLoss = null,
-              targetPrice = null,
-              rationale = "Bear Trap / SSL SL-Hunt detected near ${TechnicalIndicatorEngine.format2(snap.trapLevel ?: entryPrice)}. Avoiding false breakdown SELL.",
-            )
-          } else {
-            val conf =
-              (52.0 + netMargin * 28.0 + (bearishCount / 7.0) * 12.0)
-                .roundToInt()
-                .coerceIn(58, 90)
-            val structuralStop =
-              findBearishStop(
-                entryPrice = entryPrice,
-                atr = atrEstimate,
-                candles = candles,
-                results = allResults,
-              )
-            val risk = max(structuralStop - entryPrice, atrEstimate * 0.8)
-            val target = entryPrice - risk * 2.0
-            SignalDecision(
-              action = ResearchSignalAction.SELL,
-              confidencePct = conf,
-              stopLoss = structuralStop,
-              targetPrice = target,
-              rationale =
-                "$bearishCount/7 agents aligned Bearish (${bearishAgents.joinToString(", ")}) in ${regime.label} regime.",
-            )
-          }
-        }
-        else ->
-          SignalDecision(
-            action = ResearchSignalAction.WAIT,
-            confidencePct = (30.0 + netMargin * 30.0).roundToInt().coerceIn(30, 55),
-            stopLoss = null,
-            targetPrice = null,
-            rationale =
-              "Low directional conviction ($conflictSummary) in ${regime.label} regime. Awaiting clearer confluence.",
-          )
-      }
-
-    val signal =
-      ResearchSignal(
-        signalId = "SIG_${token}_${timeframe}_${latestCandle.timestampMs}",
-        token = token,
-        symbol = symbol,
-        timeframe = timeframe,
-        action = action,
-        confidencePct = confidencePct,
-        bullishScore = (bullishScore * 100.0).roundToInt() / 100.0,
-        bearishScore = (bearishScore * 100.0).roundToInt() / 100.0,
-        regime = regime,
-        entryPrice = entryPrice,
-        stopLoss = stopLoss,
-        targetPrice = targetPrice,
-        activeAgentsCount = activeAgentsCount,
-        conflictSummary = conflictSummary,
-        rationale = rationale,
-        candleTimestampMs = latestCandle.timestampMs,
-        createdAt = now,
-        agentVotes = votes,
-        technicalSnapshot = snap,
-      )
-
-    return OrchestratorOutput(
-      agentResults = allResults,
-      researchSignal = signal,
+    return evaluate(
+      token = token,
+      symbol = symbol,
+      timeframe = timeframe,
+      candles = candles,
+      latestTick = latestTick,
+      previousOpenInterest = previousOpenInterest,
+      includeBacktest = false,
+      exchangeSegment = exchangeSegment,
+      realTickDeltas = realTickDeltas,
+      enforceSessionFilter = enforceSessionFilter,
     )
   }
 
-  private fun estimateAtr(candles: List<CandlePoint>, period: Int = 14): Double {
-    val window = candles.takeLast(period + 1)
-    if (window.size < 2) {
-      val last = candles.last()
-      return max(last.high - last.low, last.close * 0.0025)
-    }
-    var trSum = 0.0
-    for (i in 1 until window.size) {
-      val curr = window[i]
-      val prev = window[i - 1]
-      trSum +=
-        max(
-          curr.high - curr.low,
-          max(abs(curr.high - prev.close), abs(curr.low - prev.close)),
-        )
-    }
-    return (trSum / (window.size - 1)).coerceAtLeast(candles.last().close * 0.001)
+  private fun format2(value: Double): String {
+    val rounded = (value * 100.0).roundToInt() / 100.0
+    val whole = rounded.toLong()
+    val frac = kotlin.math.abs(((rounded - whole) * 100.0).roundToInt()).toString().padStart(2, '0')
+    return "$whole.$frac"
   }
-
-  private fun findBullishStop(
-    entryPrice: Double,
-    atr: Double,
-    candles: List<CandlePoint>,
-    results: List<AgentResultItem>,
-  ): Double {
-    val candidate =
-      results
-        .filter {
-          it.status == ZoneStatus.ACTIVE &&
-            it.direction == SmcDirection.BULLISH &&
-            (it.zoneType == SmcZoneType.BULLISH_OB || it.zoneType == SmcZoneType.BULLISH_FVG) &&
-            it.zoneLow < entryPrice
-        }
-        .maxByOrNull { it.zoneLow }
-        ?.zoneLow
-        ?: candles.takeLast(6).minOf { it.low }
-
-    val buffered = candidate - atr * 0.25
-    return min(buffered, entryPrice - atr * 0.75)
-  }
-
-  private fun findBearishStop(
-    entryPrice: Double,
-    atr: Double,
-    candles: List<CandlePoint>,
-    results: List<AgentResultItem>,
-  ): Double {
-    val candidate =
-      results
-        .filter {
-          it.status == ZoneStatus.ACTIVE &&
-            it.direction == SmcDirection.BEARISH &&
-            (it.zoneType == SmcZoneType.BEARISH_OB || it.zoneType == SmcZoneType.BEARISH_FVG) &&
-            it.zoneHigh > entryPrice
-        }
-        .minByOrNull { it.zoneHigh }
-        ?.zoneHigh
-        ?: candles.takeLast(6).maxOf { it.high }
-
-    val buffered = candidate + atr * 0.25
-    return max(buffered, entryPrice + atr * 0.75)
-  }
-
-  private data class AgentEvalSpec(
-    val agentName: String,
-    val results: List<AgentResultItem>,
-    val processDetail: String,
-    val metricsAnalyzed: List<String>,
-  )
-
-  private data class SignalDecision(
-    val action: ResearchSignalAction,
-    val confidencePct: Int,
-    val stopLoss: Double?,
-    val targetPrice: Double?,
-    val rationale: String,
-  )
 }

@@ -5,7 +5,9 @@ import com.aimit.domain.model.CandlePoint
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
-class SessionVwapAgent : SmcAgent {
+class SessionVwapAgent(
+  private val htfPivotLen: Int = 2,
+) : SmcAgent {
   override val name: String = "SessionVwapAgent"
 
   override fun analyze(
@@ -18,19 +20,19 @@ class SessionVwapAgent : SmcAgent {
     val window = candles.takeLast(60)
     val latest = window.last()
 
-    var pvSum = 0.0
-    var volSum = 0.0
-    window.forEach { c ->
-      val typical = (c.high + c.low + c.close) / 3.0
-      val weight = if (c.volume > 0L) c.volume.toDouble() else 1.0
-      pvSum += typical * weight
-      volSum += weight
-    }
-
     val snap = TechnicalIndicatorEngine.computeSnapshot(candles)
     val vwap = snap.vwap
     val ema9 = snap.ema9
     val ema21 = snap.ema21
+
+    // Causal 15m HTF pivot bias matching Python indicators.py (+1 HH+HL, -1 LH+LL, 0 neutral)
+    val ind =
+      BigMoveDetectorEngine.computeIndicators(
+        candles = candles,
+        params = BigMoveDetectorEngine.DetectorParams(htfPivot = htfPivotLen),
+        timeframe = timeframe,
+      )
+    val htfBias = ind.htfBias.lastOrNull() ?: 0
 
     val diffPct = if (vwap > 0.0) ((latest.close - vwap) / vwap) * 100.0 else 0.0
     val rsiBull = snap.rsi14 in 48.0..76.0
@@ -40,6 +42,8 @@ class SessionVwapAgent : SmcAgent {
 
     val direction =
       when {
+        htfBias > 0 && latest.close >= vwap -> SmcDirection.BULLISH
+        htfBias < 0 && latest.close <= vwap -> SmcDirection.BEARISH
         latest.close > vwap && ema9 >= ema21 && rsiBull && macdBull -> SmcDirection.BULLISH
         latest.close < vwap && ema9 <= ema21 && rsiBear && macdBear -> SmcDirection.BEARISH
         latest.close > vwap && ema9 > ema21 -> SmcDirection.BULLISH
@@ -51,7 +55,13 @@ class SessionVwapAgent : SmcAgent {
       if ((direction == SmcDirection.BULLISH && rsiBull && macdBull) ||
         (direction == SmcDirection.BEARISH && rsiBear && macdBear)
       ) 0.12 else 0.0
-    val confidence = (0.54 + abs(diffPct) * 0.4 + confluenceBonus).coerceIn(0.52, 0.90)
+    val htfBonus = if ((direction == SmcDirection.BULLISH && htfBias > 0) || (direction == SmcDirection.BEARISH && htfBias < 0)) 0.10 else 0.0
+    val confidence = (0.54 + abs(diffPct) * 0.4 + confluenceBonus + htfBonus).coerceIn(0.52, 0.94)
+    val htfLabel = when {
+      htfBias > 0 -> "15m +1"
+      htfBias < 0 -> "15m -1"
+      else -> "15m 0"
+    }
     val now = currentTimeMillis()
 
     return listOf(
@@ -69,20 +79,10 @@ class SessionVwapAgent : SmcAgent {
         status = ZoneStatus.ACTIVE,
         candleTimestampMs = latest.timestampMs,
         summary =
-          "VWAP ${format2(vwap)} (${if (diffPct >= 0) "+" else ""}${format2(diffPct)}%) • RSI ${snap.rsi14.roundToInt()} • MACD ${format2(snap.macd.histogram)}",
+          "$htfLabel • VWAP ${format2(vwap)} (${if (diffPct >= 0) "+" else ""}${format2(diffPct)}%) • RSI ${snap.rsi14.roundToInt()} • MACD ${format2(snap.macd.histogram)}",
         createdAt = now,
       )
     )
-  }
-
-  private fun computeEma(values: List<Double>, period: Int): Double {
-    if (values.isEmpty()) return 0.0
-    val k = 2.0 / (period + 1)
-    var ema = values.first()
-    for (i in 1 until values.size) {
-      ema = values[i] * k + ema * (1.0 - k)
-    }
-    return ema
   }
 
   private fun format2(v: Double): String {

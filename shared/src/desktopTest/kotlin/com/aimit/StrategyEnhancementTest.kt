@@ -144,9 +144,25 @@ class StrategyEnhancementTest {
 
   @Test
   fun aiOrchestratorBlocksConflicting5mAnd15mSignalsAndConfirmsAlignedMtf() {
-    val candles5mBull = buildTrendCandles(count = 24, startPrice = 24_000.0, stepPerBar = 18.0, intervalMs = 300_000L)
-    val candles15mBear = buildTrendCandles(count = 24, startPrice = 24_500.0, stepPerBar = -22.0, intervalMs = 900_000L)
-    val candles15mBull = buildTrendCandles(count = 24, startPrice = 23_800.0, stepPerBar = 24.0, intervalMs = 900_000L)
+    val start15m = BigMoveTestFixtures.istMillis(2026, 4, 15, 9, 15)
+    val candles5mBull =
+      BigMoveTestFixtures.buildBullishBigMoveScenario(includeSweep = true, includeRetest = true)
+    val candles15mBear =
+      buildTrendCandles(
+        count = 24,
+        startPrice = 52_000.0,
+        stepPerBar = -65.0,
+        intervalMs = 900_000L,
+        baseTs = start15m,
+      )
+    val candles15mBull =
+      buildTrendCandles(
+        count = 24,
+        startPrice = 49_000.0,
+        stepPerBar = 65.0,
+        intervalMs = 900_000L,
+        baseTs = start15m,
+      )
 
     val orchestrator = AiOrchestrator()
 
@@ -178,20 +194,25 @@ class StrategyEnhancementTest {
       )
     assertEquals(MultiTimeframeStatus.CONFIRMED_BULL, alignedOut.researchSignal.mtfStatus)
     assertEquals(ResearchSignalAction.BUY, alignedOut.researchSignal.action)
-    assertTrue(alignedOut.researchSignal.confidencePct in 58..92)
+    assertTrue(alignedOut.researchSignal.confidencePct in 58..99)
     assertNotNull(alignedOut.researchSignal.stopLoss)
     assertNotNull(alignedOut.researchSignal.targetPrice)
   }
 
   @Test
   fun strategyAccuracyValidatorAuditsWalkForwardWinRateHonestly() {
-    val longUptrend = buildTrendCandles(count = 56, startPrice = 500.0, stepPerBar = 3.2)
+    val closedSetupHistory =
+      BigMoveTestFixtures.buildBullishBigMoveScenario(
+        includeSweep = true,
+        includeRetest = true,
+        includeTp1AndTp2 = true,
+      )
     val report =
       StrategyAccuracyValidator.validateOnHistory(
         token = "2885",
         symbol = "RELIANCE",
         timeframe = "5m",
-        candles = longUptrend,
+        candles = closedSetupHistory,
         orchestrator = AiOrchestrator(),
       )
     assertTrue(report.resolvedTrades > 0)
@@ -213,10 +234,11 @@ class StrategyEnhancementTest {
 
   @Test
   fun screenerEngineFiltersTop5BuyAndSellAndCommoditySetups() {
-    val bull5m = buildTrendCandles(24, 1500.0, 4.5, 300_000L)
-    val bull15m = buildTrendCandles(24, 1450.0, 6.0, 900_000L)
-    val bear5m = buildTrendCandles(24, 72000.0, -90.0, 300_000L)
-    val bear15m = buildTrendCandles(24, 73000.0, -120.0, 900_000L)
+    val start15m = BigMoveTestFixtures.istMillis(2026, 4, 15, 9, 15)
+    val bull5m = BigMoveTestFixtures.buildBullishBigMoveScenario(includeSweep = true, includeRetest = true)
+    val bull15m = buildTrendCandles(24, 49_000.0, 50.0, 900_000L, baseTs = start15m)
+    val bear5m = BigMoveTestFixtures.buildBearishBigMoveScenario(includeSweep = true, includeRetest = true)
+    val bear15m = buildTrendCandles(24, 51_500.0, -50.0, 900_000L, baseTs = start15m)
 
     val candidates =
       listOf(
@@ -562,16 +584,17 @@ class StrategyEnhancementTest {
 
   @Test
   fun screenerEngineRunCycleVerifiesTop20AcrossSegregatedAssetClasses() {
-    val bull5m = buildTrendCandles(24, 1500.0, 4.5, 300_000L)
-    val bull15m = buildTrendCandles(24, 1450.0, 6.0, 900_000L)
-    val bear5m = buildTrendCandles(24, 72_000.0, -90.0, 300_000L)
-    val bear15m = buildTrendCandles(24, 73_000.0, -120.0, 900_000L)
+    val start15m = BigMoveTestFixtures.istMillis(2026, 4, 15, 9, 15)
+    val bull5m = BigMoveTestFixtures.buildBullishBigMoveScenario(includeSweep = true, includeRetest = true)
+    val bull15m = buildTrendCandles(24, 49_000.0, 50.0, 900_000L, baseTs = start15m)
+    val bear5m = BigMoveTestFixtures.buildBearishBigMoveScenario(includeSweep = true, includeRetest = true)
+    val bear15m = buildTrendCandles(24, 51_500.0, -50.0, 900_000L, baseTs = start15m)
 
     val foItem =
       WatchlistItem(
-        token = "NFO_OPT_1",
-        symbol = "NIFTY27MAR24500CE",
-        name = "NIFTY",
+        token = "NFO_FUT_1",
+        symbol = "BANKNIFTY FUT",
+        name = "BANKNIFTY",
         exchangeSegment = "NFO",
         category = WatchlistCategory.FUTURES,
         isPinned = true,

@@ -234,6 +234,69 @@ data class AgentVoteSummary(
   val metricsAnalyzed: List<String> = emptyList(),
 )
 
+enum class DetectorStage(val label: String) {
+  IDLE("IDLE"),
+  WATCH("WATCH • SWEEP"),
+  ARMED("ARMED • OB RETEST"),
+  ENTRY("ENTRY ACTIVE"),
+  TAKE_PROFIT_WARNING("TP1 HIT • BE SL"),
+  TRADE_CLOSED("TRADE CLOSED"),
+  NO_TRADE("NO TRADE"),
+}
+
+data class StrategyChecklist(
+  val sweep: Boolean = false,
+  val structureBreak: Boolean = false,
+  val displacement: Boolean = false,
+  val fvg: Boolean = false,
+  val cvd: Boolean = false,
+  val htfBias: Boolean = false,
+  val session: Boolean = false,
+) {
+  val passedCount: Int
+    get() = listOf(sweep, structureBreak, displacement, fvg, cvd, htfBias, session).count { it }
+
+  val allPassed: Boolean
+    get() = passedCount == 7
+}
+
+data class DetectorClosedTrade(
+  val timestampMs: Long,
+  val entryTimestampMs: Long,
+  val direction: ResearchSignalAction,
+  val entryPrice: Double,
+  val exitPrice: Double,
+  val result: String,
+  val rMultiple: Double,
+)
+
+data class DetectorStateSnapshot(
+  val stage: DetectorStage = DetectorStage.IDLE,
+  val direction: ResearchSignalAction? = null,
+  val entryZoneLow: Double? = null,
+  val entryZoneHigh: Double? = null,
+  val stopLoss: Double? = null,
+  val tp1: Double? = null,
+  val tp2: Double? = null,
+  val tp1Hit: Boolean = false,
+  val riskReward: Double = 3.0,
+  val confidencePct: Int = 0,
+  val checklist: StrategyChecklist = StrategyChecklist(),
+  val cvdZ: Double = 0.0,
+  val cvdCoveragePct: Int = 0,
+  val obFvgOverlap: Boolean = false,
+  val signalsToday: Int = 0,
+  val consecSl: Int = 0,
+  val maxSignalsPerDay: Int = 2,
+  val maxConsecSl: Int = 2,
+  val isDailyLocked: Boolean = false,
+  val htfBiasValue: Int = 0,
+  val atrWilder: Double = 0.0,
+  val freshObCount: Int = 0,
+  val reason: String = "",
+  val recentTrades: List<DetectorClosedTrade> = emptyList(),
+)
+
 data class ResearchSignal(
   val signalId: String,
   val token: String,
@@ -263,6 +326,7 @@ data class ResearchSignal(
   val mtfMatrix: List<MtfTimeframeSummary> = emptyList(),
   val assetClass: MarketAssetClass = MarketAssetClass.EQUITY,
   val reconfirmationSteps: List<String> = emptyList(),
+  val detectorState: DetectorStateSnapshot? = null,
 )
 
 interface SmcAgent {

@@ -53,20 +53,24 @@ fun OptionChainDialog(
   onSelectOptionTrade: (token: String, symbol: String, side: TradeSide, price: Double, strike: Double, right: String) -> Unit,
   onDismiss: () -> Unit,
   modifier: Modifier = Modifier,
+  selectedUnderlying: String = chainState.underlyingSymbol,
+  onSelectUnderlying: ((String) -> Unit)? = null,
+  onRefreshChain: (() -> Unit)? = null,
 ) {
   val monoFont = LocalMonoFontFamily.current
+  val underlyingRoots = listOf("NIFTY", "BANKNIFTY", "SENSEX", "FINNIFTY", "MIDCPNIFTY")
 
   AlertDialog(
     onDismissRequest = onDismiss,
     modifier = modifier.fillMaxWidth().testTag("option_chain_dialog"),
     containerColor = AimitColors.TerminalSurfaceElevated,
     title = {
-      Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically,
-      ) {
-        Column {
+      Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.SpaceBetween,
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
           Row(verticalAlignment = Alignment.CenterVertically) {
             Icon(
               imageVector = Icons.Outlined.CandlestickChart,
@@ -82,16 +86,58 @@ fun OptionChainDialog(
               fontWeight = FontWeight.Bold,
             )
           }
-          Text(
-            text = "Spot: ₹${chainState.spotPrice} • Expiry: ${chainState.expiryLabel}",
-            fontFamily = monoFont,
-            fontSize = 11.sp,
-            color = AimitColors.CyanAccent,
-          )
+          Row(verticalAlignment = Alignment.CenterVertically) {
+            if (onRefreshChain != null) {
+              TextButton(onClick = onRefreshChain) {
+                Text("Refresh", fontFamily = monoFont, fontSize = 11.sp, color = AimitColors.CyanAccent)
+              }
+            }
+            IconButton(onClick = onDismiss) {
+              Icon(Icons.Outlined.Close, contentDescription = "Close", tint = AimitColors.TextMuted)
+            }
+          }
         }
-        IconButton(onClick = onDismiss) {
-          Icon(Icons.Outlined.Close, contentDescription = "Close", tint = AimitColors.TextMuted)
+
+        // Underlyings selector row (NIFTY, BANKNIFTY, SENSEX, FINNIFTY)
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          underlyingRoots.forEach { root ->
+            val isSelected = root.equals(selectedUnderlying, ignoreCase = true)
+            Box(
+              modifier = Modifier
+                .clip(RoundedCornerShape(6.dp))
+                .background(
+                  if (isSelected) AimitColors.CyanAccent.copy(alpha = 0.22f)
+                  else AimitColors.ObsidianVoid
+                )
+                .border(
+                  1.dp,
+                  if (isSelected) AimitColors.CyanAccent else AimitColors.TerminalBorder,
+                  RoundedCornerShape(6.dp)
+                )
+                .clickable { onSelectUnderlying?.invoke(root) }
+                .padding(horizontal = 8.dp, vertical = 4.dp)
+            ) {
+              Text(
+                text = root,
+                fontFamily = monoFont,
+                fontSize = 10.sp,
+                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                color = if (isSelected) AimitColors.CyanAccent else AimitColors.TextSecondary,
+              )
+            }
+          }
         }
+
+        Text(
+          text = "Spot: ₹${chainState.spotPrice} • Expiry: ${chainState.expiryLabel} • Strikes: ${chainState.strikes.size}",
+          fontFamily = monoFont,
+          fontSize = 11.sp,
+          color = AimitColors.CyanAccent,
+        )
       }
     },
     text = {

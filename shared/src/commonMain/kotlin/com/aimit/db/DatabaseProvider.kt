@@ -11,6 +11,7 @@ object DatabaseProvider {
     ensureResearchSignalsTable(driver)
     ensureWatchlistTable(driver)
     ensurePriceAlertsTable(driver)
+    ensureInstrumentQuotesTable(driver)
     val database = AimitDatabase(driver)
     database.appSettingsQueries.insertDefaultSettingsIfEmpty(currentTimeMillis())
     return database
@@ -173,5 +174,41 @@ object DatabaseProvider {
         driver.execute(null, alterSql, 0)
       }
     }
+  }
+
+  private fun ensureInstrumentQuotesTable(driver: SqlDriver) {
+    driver.execute(
+      identifier = null,
+      sql =
+        """
+        CREATE TABLE IF NOT EXISTS instrument_quotes (
+            token TEXT NOT NULL PRIMARY KEY,
+            exch_seg TEXT NOT NULL,
+            ltp REAL NOT NULL DEFAULT 0.0,
+            net_change REAL NOT NULL DEFAULT 0.0,
+            change_pct REAL NOT NULL DEFAULT 0.0,
+            open_interest INTEGER NOT NULL DEFAULT 0,
+            volume INTEGER NOT NULL DEFAULT 0,
+            day_open REAL NOT NULL DEFAULT 0.0,
+            day_high REAL NOT NULL DEFAULT 0.0,
+            day_low REAL NOT NULL DEFAULT 0.0,
+            prev_close REAL NOT NULL DEFAULT 0.0,
+            updated_at INTEGER NOT NULL DEFAULT 0
+        );
+        """.trimIndent(),
+      parameters = 0,
+    )
+    driver.execute(
+      identifier = null,
+      sql =
+        "CREATE INDEX IF NOT EXISTS idx_instrument_quotes_seg ON instrument_quotes(exch_seg, updated_at DESC);",
+      parameters = 0,
+    )
+    driver.execute(
+      identifier = null,
+      sql =
+        "CREATE INDEX IF NOT EXISTS idx_instruments_type_seg ON instruments(exch_seg, instrument_type, name);",
+      parameters = 0,
+    )
   }
 }

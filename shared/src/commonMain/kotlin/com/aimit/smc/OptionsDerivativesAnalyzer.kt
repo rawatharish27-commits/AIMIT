@@ -1,6 +1,7 @@
 package com.aimit.smc
 
 import com.aimit.domain.model.InstrumentItem
+import com.aimit.domain.model.InstrumentQuoteRecord
 import com.aimit.domain.model.ResearchSignalAction
 import kotlin.math.PI
 import kotlin.math.abs
@@ -89,9 +90,11 @@ object OptionsDerivativesAnalyzer {
       availableDerivatives.firstOrNull { inst ->
         val instName = inst.name.uppercase()
         val instType = inst.instrumentType.uppercase()
+        val normStrike = normalizeStrike(inst.strike, inst.symbol)
         (instName == cleanRoot || inst.symbol.uppercase().startsWith(cleanRoot)) &&
           (instType.startsWith("OPT") || instType.startsWith("FUT")) &&
-          (abs(inst.strike - recommendedStrike) < step * 0.4 || inst.symbol.uppercase().contains("${recommendedStrike.toInt()}$optionRight"))
+          (abs(normStrike - recommendedStrike) < step * 0.4 ||
+            inst.symbol.uppercase().contains("${recommendedStrike.toInt()}$optionRight"))
       }
 
     val expiryText =
@@ -277,11 +280,56 @@ object OptionsDerivativesAnalyzer {
   private fun formatStrike(v: Double): String =
     if (abs(v - v.roundToInt()) < 0.01) v.roundToInt().toString() else round2(v).toString()
 
+  fun normalizeStrike(rawStrike: Double, symbol: String): Double {
+    if (rawStrike <= 0.0) return rawStrike
+    val sym = symbol.uppercase()
+    if ((sym.endsWith("CE") || sym.endsWith("PE")) && rawStrike >= 5000.0) {
+      val div100 = rawStrike / 100.0
+      val divInt = div100.roundToInt()
+      if (divInt > 0 && abs(div100 - divInt) < 0.05 && sym.contains(divInt.toString())) {
+        return div100
+      }
+      if (rawStrike >= 500_000.0) {
+        return div100
+      }
+    }
+    return rawStrike
+  }
+
+  fun parseExpirySortKey(expiry: String): Long {
+    if (expiry.isBlank()) return Long.MAX_VALUE
+    val clean = expiry.trim().uppercase()
+    val match = Regex("""^(\d{1,2})([A-Z]{3})(\d{2,4})$""").find(clean) ?: return Long.MAX_VALUE - 1
+    val day = match.groupValues[1].toIntOrNull() ?: return Long.MAX_VALUE - 1
+    val monStr = match.groupValues[2]
+    val yearRaw = match.groupValues[3].toIntOrNull() ?: return Long.MAX_VALUE - 1
+    val year = if (yearRaw < 100) 2000 + yearRaw else yearRaw
+    val month =
+      when (monStr) {
+        "JAN" -> 1
+        "FEB" -> 2
+        "MAR" -> 3
+        "APR" -> 4
+        "MAY" -> 5
+        "JUN" -> 6
+        "JUL" -> 7
+        "AUG" -> 8
+        "SEP" -> 9
+        "OCT" -> 10
+        "NOV" -> 11
+        "DEC" -> 12
+        else -> 13
+      }
+    return year * 10_000L + month * 100L + day
+  }
+
   fun buildOptionChain(
     underlyingSymbol: String,
     spotPrice: Double,
     availableDerivatives: List<InstrumentItem> = emptyList(),
     snapshot: TechnicalSnapshot? = null,
+    liveQuotesByToken: Map<String, InstrumentQuoteRecord> = emptyMap(),
+    exchangeSegmentHint: String? = null,
   ): OptionChainState {
     val cleanRoot =
       underlyingSymbol.uppercase()
@@ -290,70 +338,144 @@ object OptionsDerivativesAnalyzer {
         .replace(Regex("""\d{2}[A-Z]{3}\d{2}.*"""), "")
         .ifBlank { underlyingSymbol.uppercase() }
 
-    val safeSpot = if (spotPrice > 0.0) spotPrice else 24500.0
+    val defaultSpot =
+      when (cleanRoot) {
+        "BANKNIFTY" -> 52_000.0
+        "SENSEX" -> 80_500.0
+        "FINNIFTY" -> 23_800.0
+        "MIDCPNIFTY" -> 12_500.0
+        else -> 24_500.0
+      }
+    val safeSpot = if (spotPrice > 0.0) spotPrice else defaultSpot
     val step = strikeStepFor(cleanRoot, safeSpot)
     val atmStrike = ((safeSpot / step).roundToInt() * step).coerceAtLeast(step)
 
     val dailyVolPct =
-      snapshot?.let { (it.atr14 / safeSpot) * sqrt(18.0) * 100.0 } ?: 18.0
-    val iv = (dailyVolPct / 100.0).coerceIn(0.12, 0.65)
+      snapshot?.let { (it.atr14 / safeSpot) * sqrt(18.0) * 100.0 } ?: 16.5
+    val iv = (dailyVolPct / 100.0).coerceIn(0.11, 0.65)
     val timeYears = 4.0 / 365.0
     val riskFree = 0.068
 
-    val strikeOffsets = (-5..5)
+    val matchingOptions =
+      availableDerivatives.filter { inst ->
+        val instName = inst.name.uppercase()
+        val sym = inst.symbol.uppercase()
+        val isOpt = inst.instrumentType.uppercase().startsWith("OPT") || sym.endsWith("CE") || sym.endsWith("PE")
+        isOpt && (instName == cleanRoot || sym.startsWith(cleanRoot))
+      }
+
+    val nearestExpiry =
+      matchingOptions
+        .map { it.expiry.trim() }
+        .filter { it.isNotBlank() }
+        .minByOrNull { parseExpirySortKey(it) }
+    val activeExpiryOptions =
+      if (nearestExpiry != null) matchingOptions.filter { it.expiry.equals(nearestExpiry, ignoreCase = true) }
+      else matchingOptions
+
+    val strikeOffsets = (-6..6)
     var totalCallOi = 0L
     var totalPutOi = 0L
 
-    val strikeRows = strikeOffsets.map { offset ->
-      val strike = atmStrike + offset * step
-      val isAtm = offset == 0
+    val strikeRows =
+      strikeOffsets.map { offset ->
+        val strike = atmStrike + offset * step
+        val strikeIntStr = strike.roundToInt().toString()
+        val isAtm = offset == 0
 
-      val callGreeks = computeBlackScholesGreeks(safeSpot, strike, timeYears, riskFree, iv, isCall = true)
-      val putGreeks = computeBlackScholesGreeks(safeSpot, strike, timeYears, riskFree, iv, isCall = false)
+        val callGreeks = computeBlackScholesGreeks(safeSpot, strike, timeYears, riskFree, iv, isCall = true)
+        val putGreeks = computeBlackScholesGreeks(safeSpot, strike, timeYears, riskFree, iv, isCall = false)
 
-      val callMatch = availableDerivatives.firstOrNull { inst ->
-        inst.symbol.contains("${strike.toInt()}CE") ||
-          (inst.name.equals(cleanRoot, true) && abs(inst.strike - strike) < step * 0.4 && inst.symbol.endsWith("CE"))
+        val callMatch =
+          activeExpiryOptions.firstOrNull { inst ->
+            val sym = inst.symbol.uppercase()
+            val normStrike = normalizeStrike(inst.strike, sym)
+            sym.endsWith("CE") &&
+              (abs(normStrike - strike) < step * 0.35 || sym.endsWith("${strikeIntStr}CE"))
+          }
+        val putMatch =
+          activeExpiryOptions.firstOrNull { inst ->
+            val sym = inst.symbol.uppercase()
+            val normStrike = normalizeStrike(inst.strike, sym)
+            sym.endsWith("PE") &&
+              (abs(normStrike - strike) < step * 0.35 || sym.endsWith("${strikeIntStr}PE"))
+          }
+
+        val callQuote = callMatch?.let { liveQuotesByToken[it.token] }
+        val putQuote = putMatch?.let { liveQuotesByToken[it.token] }
+
+        val resolvedCallLtp =
+          callQuote?.ltp?.takeIf { it > 0.0 }?.let { round2(it) } ?: round2(callGreeks.price)
+        val resolvedCallChg =
+          callQuote?.takeIf { it.ltp > 0.0 }?.changePct?.let { round2(it) } ?: 0.0
+        val resolvedCallOi = callQuote?.openInterest ?: 0L
+
+        val resolvedPutLtp =
+          putQuote?.ltp?.takeIf { it > 0.0 }?.let { round2(it) } ?: round2(putGreeks.price)
+        val resolvedPutChg =
+          putQuote?.takeIf { it.ltp > 0.0 }?.changePct?.let { round2(it) } ?: 0.0
+        val resolvedPutOi = putQuote?.openInterest ?: 0L
+
+        totalCallOi += resolvedCallOi
+        totalPutOi += resolvedPutOi
+
+        OptionChainStrikeRow(
+          strikePrice = strike,
+          isAtm = isAtm,
+          callToken = callMatch?.token.orEmpty(),
+          callSymbol = callMatch?.symbol ?: "$cleanRoot ${formatStrike(strike)} CE",
+          callLtp = resolvedCallLtp,
+          callChangePct = resolvedCallChg,
+          callOi = resolvedCallOi,
+          callDelta = round2(callGreeks.delta),
+          callIv = round2(iv * 100.0),
+          putToken = putMatch?.token.orEmpty(),
+          putSymbol = putMatch?.symbol ?: "$cleanRoot ${formatStrike(strike)} PE",
+          putLtp = resolvedPutLtp,
+          putChangePct = resolvedPutChg,
+          putOi = resolvedPutOi,
+          putDelta = round2(putGreeks.delta),
+          putIv = round2(iv * 100.0),
+        )
       }
-      val putMatch = availableDerivatives.firstOrNull { inst ->
-        inst.symbol.contains("${strike.toInt()}PE") ||
-          (inst.name.equals(cleanRoot, true) && abs(inst.strike - strike) < step * 0.4 && inst.symbol.endsWith("PE"))
+
+    val pcr =
+      if (totalCallOi > 0L) round2(totalPutOi.toDouble() / totalCallOi.toDouble())
+      else 1.0
+
+    // Compute Max Pain strike when real OI exists across strikes, otherwise ATM strike
+    val maxPain =
+      if (totalCallOi + totalPutOi > 0L) {
+        strikeRows.minByOrNull { candidateRow ->
+          val k = candidateRow.strikePrice
+          strikeRows.sumOf { r ->
+            val callPain = max(0.0, k - r.strikePrice) * r.callOi.toDouble()
+            val putPain = max(0.0, r.strikePrice - k) * r.putOi.toDouble()
+            callPain + putPain
+          }
+        }?.strikePrice ?: atmStrike
+      } else {
+        atmStrike
       }
 
-      val callOi = 120_000L + (10 - abs(offset)) * 18_000L
-      val putOi = 110_000L + (10 - abs(offset)) * 19_500L
-      totalCallOi += callOi
-      totalPutOi += putOi
-
-      OptionChainStrikeRow(
-        strikePrice = strike,
-        isAtm = isAtm,
-        callToken = callMatch?.token ?: "OPT_CE_${strike.toInt()}",
-        callSymbol = callMatch?.symbol ?: "$cleanRoot ${formatStrike(strike)} CE",
-        callLtp = round2(callGreeks.price),
-        callChangePct = round2(if (offset <= 0) 4.2 - offset * 1.1 else -3.5 - offset * 1.2),
-        callOi = callOi,
-        callDelta = round2(callGreeks.delta),
-        callIv = round2(iv * 100.0),
-        putToken = putMatch?.token ?: "OPT_PE_${strike.toInt()}",
-        putSymbol = putMatch?.symbol ?: "$cleanRoot ${formatStrike(strike)} PE",
-        putLtp = round2(putGreeks.price),
-        putChangePct = round2(if (offset >= 0) 5.1 + offset * 1.2 else -4.2 + offset * 1.1),
-        putOi = putOi,
-        putDelta = round2(putGreeks.delta),
-        putIv = round2(iv * 100.0),
-      )
-    }
-
-    val pcr = if (totalCallOi > 0) round2(totalPutOi.toDouble() / totalCallOi.toDouble()) else 1.0
+    val resolvedExchange =
+      exchangeSegmentHint?.takeIf { it.isNotBlank() }
+        ?: activeExpiryOptions.firstOrNull()?.exchangeSegment?.takeIf { it.isNotBlank() }
+        ?: when {
+          cleanRoot == "SENSEX" || cleanRoot == "BANKEX" -> "BFO"
+          cleanRoot in setOf("GOLD", "GOLDM", "CRUDEOIL", "CRUDEOILM", "NATURALGAS", "SILVER", "SILVERM") -> "MCX"
+          else -> "NFO"
+        }
 
     return OptionChainState(
       underlyingSymbol = cleanRoot,
-      underlyingExchange = if (cleanRoot == "SENSEX") "BFO" else if (cleanRoot in setOf("GOLD", "CRUDEOIL", "NATURALGAS", "SILVER")) "MCX" else "NFO",
+      underlyingExchange = resolvedExchange,
       spotPrice = round2(safeSpot),
-      expiryLabel = defaultExpiryScheduleLabel(cleanRoot, "NSE"),
+      atmStrike = atmStrike,
+      impliedVolPct = round2(iv * 100.0),
+      expiryLabel = nearestExpiry?.takeIf { it.isNotBlank() } ?: defaultExpiryScheduleLabel(cleanRoot, resolvedExchange),
       pcr = pcr,
-      maxPainStrike = atmStrike,
+      maxPainStrike = maxPain,
       strikes = strikeRows,
     )
   }

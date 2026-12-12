@@ -7,7 +7,7 @@ import kotlin.math.max
 import kotlin.math.roundToInt
 
 class FvgAgent(
-  private val minGapRatio: Double = 0.0002, // 0.02% minimum imbalance filter
+  private val minGapRatio: Double = 0.0001, // minimum 0.01% gap imbalance filter
 ) : SmcAgent {
   override val name: String = "FvgAgent"
 
@@ -27,8 +27,8 @@ class FvgAgent(
       val c2 = candles[i + 2]
       val midRange = max(c1.high - c1.low, 0.01)
 
-      // Bullish Fair Value Gap: c2.low > c0.high with bullish displacement
-      if (c2.low > c0.high && c1.close > c1.open) {
+      // Python indicators.py: bull_fvg[i+2] = df["low"].iloc[i+2] > df["high"].iloc[i]
+      if (c2.low > c0.high && c1.close >= c1.open) {
         val gapLow = c0.high
         val gapHigh = c2.low
         val gapSize = gapHigh - gapLow
@@ -37,7 +37,7 @@ class FvgAgent(
           val status = if (isMitigated) ZoneStatus.MITIGATED else ZoneStatus.ACTIVE
           val impulseRatio = (gapSize / midRange).coerceIn(0.1, 1.0)
           val confidence =
-            ((if (status == ZoneStatus.ACTIVE) 0.68 else 0.45) + impulseRatio * 0.25)
+            ((if (status == ZoneStatus.ACTIVE) 0.70 else 0.45) + impulseRatio * 0.24)
               .coerceIn(0.45, 0.95)
 
           results.add(
@@ -62,8 +62,8 @@ class FvgAgent(
         }
       }
 
-      // Bearish Fair Value Gap: c2.high < c0.low with bearish displacement
-      if (c2.high < c0.low && c1.close < c1.open) {
+      // Python indicators.py: bear_fvg[i+2] = df["high"].iloc[i+2] < df["low"].iloc[i]
+      if (c2.high < c0.low && c1.close <= c1.open) {
         val gapLow = c2.high
         val gapHigh = c0.low
         val gapSize = gapHigh - gapLow
@@ -72,7 +72,7 @@ class FvgAgent(
           val status = if (isMitigated) ZoneStatus.MITIGATED else ZoneStatus.ACTIVE
           val impulseRatio = (gapSize / midRange).coerceIn(0.1, 1.0)
           val confidence =
-            ((if (status == ZoneStatus.ACTIVE) 0.68 else 0.45) + impulseRatio * 0.25)
+            ((if (status == ZoneStatus.ACTIVE) 0.70 else 0.45) + impulseRatio * 0.24)
               .coerceIn(0.45, 0.95)
 
           results.add(

@@ -158,6 +158,7 @@ data class ResearchResultState(
   val bearishScore: Double = 0.0,
   val activeAgentsCount: Int = 0,
   val conflictSummary: String = "",
+  val detectorState: com.aimit.smc.DetectorStateSnapshot? = null,
 )
 
 data class SyncSummary(
@@ -285,6 +286,40 @@ data class PendingOrderDraft(
   val sourceLabel: String = "AI Strategy",
 )
 
+data class InstrumentQuoteRecord(
+  val token: String,
+  val exchangeSegment: String,
+  val ltp: Double,
+  val netChange: Double,
+  val changePct: Double,
+  val openInterest: Long,
+  val volume: Long,
+  val dayOpen: Double,
+  val dayHigh: Double,
+  val dayLow: Double,
+  val prevClose: Double,
+  val updatedAt: Long,
+)
+
+data class UniverseCoverageCounts(
+  val nifty500StocksCount: Long = 0L,
+  val futuresCount: Long = 0L,
+  val optionsCount: Long = 0L,
+  val indicesCount: Long = 0L,
+  val commoditiesCount: Long = 0L,
+  val liveQuotesCount: Long = 0L,
+  val totalMasterCount: Long = 0L,
+)
+
+enum class InstrumentPickerCategory(val label: String) {
+  ALL("All"),
+  STOCKS_500("Stocks (500)"),
+  INDICES("Indices"),
+  FUTURES("Futures"),
+  OPTIONS("Options"),
+  MCX("MCX"),
+}
+
 data class DashboardUiState(
   val currentTab: TerminalTab = TerminalTab.DASHBOARD,
   val isLoading: Boolean = true,
@@ -295,6 +330,7 @@ data class DashboardUiState(
   val syncProgressMessage: String? = null,
   val settings: AppSettingsState = AppSettingsState(),
   val metrics: DatabaseMetrics = DatabaseMetrics(),
+  val universeCounts: UniverseCoverageCounts = UniverseCoverageCounts(),
   val candles: List<CandlePoint> = emptyList(),
   val liveQuote: LiveQuoteState? = null,
   val recentTicks: List<TickTapeEntry> = emptyList(),
@@ -322,6 +358,7 @@ data class DashboardUiState(
   val paperTradeTicket: PaperTradeTicketState = PaperTradeTicketState(),
   val searchResults: List<InstrumentItem> = emptyList(),
   val instrumentQuery: String = "",
+  val instrumentPickerCategory: InstrumentPickerCategory = InstrumentPickerCategory.ALL,
   val researchResult: ResearchResultState = ResearchResultState(),
   val activeModuleDetail: TerminalModule? = null,
   val showModeSwitchDialog: Boolean = false,
@@ -330,6 +367,7 @@ data class DashboardUiState(
   val showDhcpAssistantDialog: Boolean = false,
   val autoPaperFailoverOnIpMismatch: Boolean = true,
   val systemCycle: com.aimit.smc.SystemCycleState = com.aimit.smc.SystemCycleState(),
+  val selectedOptionChainRoot: String = "NIFTY",
   val optionChain: com.aimit.smc.OptionChainState = com.aimit.smc.OptionChainState(),
   val showOptionChainModal: Boolean = false,
   val lastDetectedPublicIp: String? = null,

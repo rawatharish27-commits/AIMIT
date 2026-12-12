@@ -480,7 +480,7 @@ class SmartApiRestAdapter(
 
   @OptIn(io.ktor.utils.io.InternalAPI::class)
   suspend fun fetchInstrumentMaster(
-    maxLimit: Int = 18000,
+    maxLimit: Int = 250_000,
   ): Result<List<SmartApiInstrumentDto>> = runCatchingApi {
     val httpResponse =
       httpClient.get(SCRIP_MASTER_URL) {
@@ -493,57 +493,95 @@ class SmartApiRestAdapter(
       )
     }
 
-    val channel: ByteReadChannel = httpResponse.bodyAsChannel()
-    val results = ArrayList<SmartApiInstrumentDto>(minOf(maxLimit, 4000))
-    val buffer = ByteArray(32 * 1024)
+    val bodyText = httpResponse.bodyAsText()
+    val results = ArrayList<SmartApiInstrumentDto>(minOf(maxLimit, 16_000))
     val sb = StringBuilder()
     var inObject = false
+    var inString = false
+    var escaped = false
+    var braceDepth = 0
 
-    while (!channel.isClosedForRead && results.size < maxLimit) {
-      val hasData = channel.awaitContent(1)
-      if (!hasData) break
-      val readBytes = channel.readBuffer.readAtMostTo(buffer, 0, buffer.size)
-      if (readBytes <= 0) break
-      val textChunk = buffer.decodeToString(0, readBytes)
-
-      for (ch in textChunk) {
+    for (ch in bodyText) {
+      if (!inObject) {
         if (ch == '{') {
           inObject = true
+          inString = false
+          escaped = false
+          braceDepth = 1
           sb.clear()
           sb.append(ch)
-        } else if (ch == '}' && inObject) {
-          sb.append(ch)
-          inObject = false
-          val objStr = sb.toString()
-          sb.clear()
-          try {
-            val dto = SmartApiJson.decodeFromString<SmartApiInstrumentDto>(objStr)
-            val seg = dto.exch_seg.trim().uppercase()
-            val instType = dto.instrumenttype.trim().uppercase()
-            val isTrackedEq =
-              (seg == "NSE" && (dto.symbol.endsWith("-EQ", ignoreCase = true) || instType.isBlank() || instType == "AMXIDX")) ||
-                (seg == "BSE" && (instType.isBlank() || instType == "AMXIDX"))
-            val isTrackedMcx =
-              seg == "MCX" && (instType == "FUTCOM" || instType == "OPTFUT")
-            val isTrackedFo =
-              (seg == "NFO" && (instType == "FUTIDX" || instType == "FUTSTK" ||
-                (instType == "OPTIDX" && (dto.name == "NIFTY" || dto.name == "BANKNIFTY" || dto.name == "FINNIFTY" || dto.name == "MIDCPNIFTY")))) ||
-                (seg == "BFO" && (instType == "FUTIDX" || (instType == "OPTIDX" && dto.name == "SENSEX")))
-            if (isTrackedEq || isTrackedMcx || isTrackedFo) {
-              if (dto.token.isNotBlank() && dto.symbol.isNotBlank()) {
+        }
+        continue
+      }
+
+      sb.append(ch)
+      if (escaped) {
+        escaped = false
+        continue
+      }
+      if (ch == '\\' && inString) {
+        escaped = true
+        continue
+      }
+      if (ch == '"') {
+        inString = !inString
+        continue
+      }
+      if (!inString) {
+        if (ch == '{') {
+          braceDepth++
+        } else if (ch == '}') {
+          braceDepth--
+          if (braceDepth == 0) {
+            inObject = false
+            val objStr = sb.toString()
+            sb.clear()
+            try {
+              val dto = SmartApiJson.decodeFromString<SmartApiInstrumentDto>(objStr)
+              if (isTrackedMasterInstrument(dto) && dto.token.isNotBlank() && dto.symbol.isNotBlank()) {
                 results.add(dto)
                 if (results.size >= maxLimit) break
               }
+            } catch (_: Throwable) {
+              // Skip malformed single item
             }
-          } catch (_: Throwable) {
-            // Skip malformed single item
           }
-        } else if (inObject) {
-          sb.append(ch)
         }
       }
     }
     results
+  }
+
+  private fun isTrackedMasterInstrument(dto: SmartApiInstrumentDto): Boolean {
+    val seg = dto.exch_seg.trim().uppercase()
+    val instType = dto.instrumenttype.trim().uppercase()
+    val nameUpper = dto.name.trim().uppercase()
+    val symUpper = dto.symbol.trim().uppercase()
+
+    val isTrackedEqOrIndex =
+      (seg == "NSE" && (symUpper.endsWith("-EQ") || instType.isBlank() || instType == "AMXIDX" || instType == "INDEX")) ||
+        (seg == "BSE" && (instType.isBlank() || instType == "AMXIDX" || instType == "INDEX" || nameUpper in setOf("SENSEX", "BANKEX", "SENSEX50")))
+
+    val isTrackedMcx =
+      seg == "MCX" && (instType == "FUTCOM" || instType == "OPTFUT")
+
+    val isTrackedNfo =
+      seg == "NFO" && (
+        instType == "FUTIDX" ||
+          instType == "FUTSTK" ||
+          (instType == "OPTIDX" && nameUpper in setOf("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTYNXT50")) ||
+          instType == "OPTSTK"
+        )
+
+    val isTrackedBfo =
+      seg == "BFO" && (
+        instType == "FUTIDX" ||
+          instType == "FUTSTK" ||
+          instType == "OPTIDX" ||
+          instType == "OPTSTK"
+        )
+
+    return isTrackedEqOrIndex || isTrackedMcx || isTrackedNfo || isTrackedBfo
   }
 
   suspend fun searchScrip(
