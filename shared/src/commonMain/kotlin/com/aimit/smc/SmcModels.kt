@@ -3,6 +3,87 @@ package com.aimit.smc
 import com.aimit.domain.model.CandlePoint
 import com.aimit.domain.model.ResearchSignalAction
 
+enum class MarketAssetClass(val label: String) {
+  EQUITY("Equity Stocks"),
+  FUTURES("Futures"),
+  OPTIONS("Options"),
+  DERIVATIVE_FO("Equity F&O"),
+  COMMODITY("MCX Commodity"),
+  INDEX("Indices");
+
+  companion object {
+    fun infer(exchangeSegment: String, instrumentType: String = "", symbol: String = ""): MarketAssetClass {
+      val seg = exchangeSegment.trim().uppercase()
+      val type = instrumentType.trim().uppercase()
+      val sym = symbol.trim().uppercase()
+      return when {
+        seg == "MCX" || type == "FUTCOM" || type == "OPTFUT" -> COMMODITY
+        sym.endsWith("CE") || sym.endsWith("PE") || type.startsWith("OPT") || sym.contains("27MAR24500CE") -> OPTIONS
+        type.startsWith("FUT") || sym.endsWith("FUT") -> FUTURES
+        seg == "NFO" || seg == "BFO" -> DERIVATIVE_FO
+        type == "INDEX" || sym in setOf("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "INDIAVIX", "NIFTYIT", "NIFTYAUTO") ->
+          INDEX
+        else -> EQUITY
+      }
+    }
+  }
+}
+
+data class OptionChainStrikeRow(
+  val strikePrice: Double,
+  val strike: Double = strikePrice,
+  val isAtm: Boolean = false,
+  val callToken: String = "",
+  val callSymbol: String = "",
+  val callTradingSymbol: String = callSymbol,
+  val callLtp: Double = 0.0,
+  val callChangePct: Double = 0.0,
+  val callOi: Long = 0L,
+  val callDelta: Double = 0.0,
+  val callIv: Double = 0.0,
+  val putToken: String = "",
+  val putSymbol: String = "",
+  val putTradingSymbol: String = putSymbol,
+  val putLtp: Double = 0.0,
+  val putChangePct: Double = 0.0,
+  val putOi: Long = 0L,
+  val putDelta: Double = 0.0,
+  val putIv: Double = 0.0,
+)
+
+data class OptionChainState(
+  val underlyingSymbol: String = "NIFTY",
+  val underlyingExchange: String = "NSE",
+  val spotPrice: Double = 24500.0,
+  val atmStrike: Double = spotPrice,
+  val impliedVolPct: Double = 18.0,
+  val expiryLabel: String = "Current Expiry",
+  val pcr: Double = 1.0,
+  val maxPainStrike: Double = 24500.0,
+  val strikes: List<OptionChainStrikeRow> = emptyList(),
+)
+
+data class SystemCycleState(
+  val isRunning: Boolean = false,
+  val currentStageName: String = "Standby",
+  val stageIndex: Int = 0,
+  val totalStages: Int = 6,
+  val scannedTotalCount: Int = 0,
+  val totalUniverseCount: Int = 560,
+  val scannedStocksCount: Int = 0,
+  val scannedFuturesCount: Int = 0,
+  val scannedOptionsCount: Int = 0,
+  val scannedIndicesCount: Int = 0,
+  val scannedCommoditiesCount: Int = 0,
+  val currentEvaluatingSymbol: String = "",
+  val passingStructureCount: Int = 0,
+  val passingLiquidityCount: Int = 0,
+  val passingSevenAgentCount: Int = 0,
+  val verifiedTradesCount: Int = 0,
+  val lastCycleCompletedAtMs: Long = 0L,
+  val cycleLogs: List<String> = emptyList(),
+)
+
 enum class SmcDirection(val label: String) {
   BULLISH("BULLISH"),
   BEARISH("BEARISH"),
@@ -25,7 +106,9 @@ enum class SmcZoneType(val label: String) {
   BEARISH_OB("Bear OB"),
   REGIME("Regime"),
   ORDER_FLOW("Order Flow"),
-  VWAP_BIAS("VWAP Bias");
+  VWAP_BIAS("VWAP Bias"),
+  TRAP_HUNT("SL Hunt / Trap"),
+  PIVOT_MA("Pivot & Multi-MA");
 
   companion object {
     fun fromStorage(raw: String): SmcZoneType =
@@ -59,6 +142,71 @@ enum class MarketRegime(val label: String) {
   }
 }
 
+enum class MultiTimeframeStatus(val label: String) {
+  CONFIRMED_BULL("5m + 15m BULL CONFIRMED"),
+  CONFIRMED_BEAR("5m + 15m BEAR CONFIRMED"),
+  CONFLICT("5m vs 15m CONFLICT (WAIT)"),
+  SINGLE_TF("SINGLE TF ONLY"),
+  INSUFFICIENT("INSUFFICIENT HTF DATA"),
+}
+
+data class SlTargetPlan(
+  val entryPrice: Double,
+  val stopLoss: Double,
+  val target1: Double,
+  val target2: Double,
+  val target3Runner: Double,
+  val primaryTarget: Double,
+  val riskRewardRatio: Double,
+  val setupPatternTag: String,
+  val isBigExpansionSetup: Boolean,
+  val slAnchorReason: String,
+  val tpAnchorReason: String,
+)
+
+data class OptionsTradePlan(
+  val contractSymbol: String,
+  val contractToken: String,
+  val exchangeSegment: String,
+  val instrumentType: String,
+  val optionRight: String, // "CE", "PE", "FUT"
+  val strikePrice: Double,
+  val expiryLabel: String,
+  val spotPrice: Double,
+  val estimatedPremium: Double,
+  val optionStopLoss: Double,
+  val optionTarget1: Double,
+  val optionTarget2: Double,
+  val impliedVolPct: Double,
+  val delta: Double,
+  val gamma: Double,
+  val thetaPerDay: Double,
+  val vega: Double,
+  val pcrBias: String,
+  val isApprovedByAgents: Boolean,
+  val cautionNote: String,
+)
+
+data class MtfTimeframeSummary(
+  val timeframe: String,
+  val candlesCount: Int,
+  val bias: ResearchSignalAction,
+  val rsi14: Double,
+  val trendLabel: String,
+)
+
+data class BacktestAccuracyReport(
+  val resolvedTrades: Int = 0,
+  val wins: Int = 0,
+  val losses: Int = 0,
+  val historicalWinRatePct: Int = 0,
+  val profitFactor: Double = 0.0,
+  val avgRiskReward: Double = 2.0,
+  val verdictHeadline: String = "UNVERIFIED",
+  val honestyNote: String =
+    "Awaiting sufficient historical candles for walk-forward strategy validation.",
+)
+
 data class AgentResultItem(
   val resultId: String,
   val agentName: String,
@@ -82,6 +230,8 @@ data class AgentVoteSummary(
   val confidence: Double,
   val weight: Double,
   val summary: String,
+  val processDetail: String = "",
+  val metricsAnalyzed: List<String> = emptyList(),
 )
 
 data class ResearchSignal(
@@ -103,6 +253,16 @@ data class ResearchSignal(
   val candleTimestampMs: Long,
   val createdAt: Long,
   val agentVotes: List<AgentVoteSummary> = emptyList(),
+  val mtfStatus: MultiTimeframeStatus = MultiTimeframeStatus.SINGLE_TF,
+  val tf5mAction: ResearchSignalAction = ResearchSignalAction.WAIT,
+  val tf15mAction: ResearchSignalAction = ResearchSignalAction.WAIT,
+  val backtestReport: BacktestAccuracyReport = BacktestAccuracyReport(),
+  val technicalSnapshot: TechnicalSnapshot? = null,
+  val slTargetPlan: SlTargetPlan? = null,
+  val optionsPlan: OptionsTradePlan? = null,
+  val mtfMatrix: List<MtfTimeframeSummary> = emptyList(),
+  val assetClass: MarketAssetClass = MarketAssetClass.EQUITY,
+  val reconfirmationSteps: List<String> = emptyList(),
 )
 
 interface SmcAgent {

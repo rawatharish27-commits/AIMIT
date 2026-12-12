@@ -135,7 +135,7 @@ fun AiTradePromptBanner(
               colors = ButtonDefaults.buttonColors(containerColor = signalColor, contentColor = Color.White),
               modifier = Modifier.testTag("execute_ai_trade_button"),
             ) {
-              Text("Execute ${latestSignal.action.label} Trade", fontWeight = FontWeight.Bold)
+              Text("Execute ${latestSignal.action.label} → Order Window", fontWeight = FontWeight.Bold)
             }
           }
         }

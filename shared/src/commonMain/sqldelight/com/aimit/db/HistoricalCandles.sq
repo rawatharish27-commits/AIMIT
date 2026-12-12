@@ -35,6 +35,9 @@ countCandlesForToken:
 SELECT COUNT(*) FROM historical_candles
 WHERE token = ? AND timeframe = ?;
 
+countAllCandles:
+SELECT COUNT(*) FROM historical_candles;
+
 deleteCandlesForToken:
 DELETE FROM historical_candles
 WHERE token = ? AND timeframe = ?;

@@ -9,6 +9,8 @@ object DatabaseProvider {
     ensureAppSettingsColumns(driver)
     ensureAgentResultsTable(driver)
     ensureResearchSignalsTable(driver)
+    ensureWatchlistTable(driver)
+    ensurePriceAlertsTable(driver)
     val database = AimitDatabase(driver)
     database.appSettingsQueries.insertDefaultSettingsIfEmpty(currentTimeMillis())
     return database
@@ -77,6 +79,65 @@ object DatabaseProvider {
       identifier = null,
       sql =
         "CREATE INDEX IF NOT EXISTS idx_research_signals_lookup ON research_signals(token, timeframe, created_at DESC);",
+      parameters = 0,
+    )
+  }
+
+  private fun ensureWatchlistTable(driver: SqlDriver) {
+    driver.execute(
+      identifier = null,
+      sql =
+        """
+        CREATE TABLE IF NOT EXISTS watchlist_items (
+            token TEXT NOT NULL PRIMARY KEY,
+            symbol TEXT NOT NULL,
+            name TEXT NOT NULL,
+            exch_seg TEXT NOT NULL,
+            category TEXT NOT NULL DEFAULT 'NSE500',
+            is_pinned INTEGER NOT NULL DEFAULT 0,
+            lot_size INTEGER NOT NULL DEFAULT 1,
+            tick_size REAL NOT NULL DEFAULT 0.05,
+            last_price REAL NOT NULL DEFAULT 0.0,
+            change_pct REAL NOT NULL DEFAULT 0.0,
+            open_interest INTEGER NOT NULL DEFAULT 0,
+            updated_at INTEGER NOT NULL DEFAULT 0
+        );
+        """.trimIndent(),
+      parameters = 0,
+    )
+    driver.execute(
+      identifier = null,
+      sql =
+        "CREATE INDEX IF NOT EXISTS idx_watchlist_category ON watchlist_items(category, is_pinned DESC, symbol ASC);",
+      parameters = 0,
+    )
+  }
+
+  private fun ensurePriceAlertsTable(driver: SqlDriver) {
+    driver.execute(
+      identifier = null,
+      sql =
+        """
+        CREATE TABLE IF NOT EXISTS price_alerts (
+            alert_id TEXT NOT NULL PRIMARY KEY,
+            token TEXT NOT NULL,
+            symbol TEXT NOT NULL,
+            exch_seg TEXT NOT NULL,
+            condition_type TEXT NOT NULL,
+            target_price REAL NOT NULL DEFAULT 0.0,
+            is_active INTEGER NOT NULL DEFAULT 1,
+            is_triggered INTEGER NOT NULL DEFAULT 0,
+            triggered_message TEXT NOT NULL DEFAULT '',
+            created_at INTEGER NOT NULL,
+            triggered_at INTEGER
+        );
+        """.trimIndent(),
+      parameters = 0,
+    )
+    driver.execute(
+      identifier = null,
+      sql =
+        "CREATE INDEX IF NOT EXISTS idx_price_alerts_active ON price_alerts(is_active, is_triggered, created_at DESC);",
       parameters = 0,
     )
   }

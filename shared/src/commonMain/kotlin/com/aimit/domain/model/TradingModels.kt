@@ -28,7 +28,58 @@ enum class ResearchSignalAction(val label: String) {
 
 enum class TerminalTab(val label: String) {
   DASHBOARD("Terminal"),
-  PAPER_TRADING("Paper Trade"),
+  SCREENER("Screener"),
+  WATCHLIST("Watchlist"),
+  ALERTS("Alerts"),
+  ORDER_WINDOW("Orders"),
+  PORTFOLIO("Portfolio"),
+  PAPER_TRADING("Paper"),
+}
+
+enum class WatchlistCategory(val label: String) {
+  ALL("All"),
+  PINNED("Pinned"),
+  NSE500("Stocks"),
+  FUTURES("Futures"),
+  OPTIONS("Options Chain"),
+  INDEX("Indices"),
+  COMMODITY("MCX Commodity"),
+  DERIVATIVE_FO("Equity F&O");
+
+  companion object {
+    fun fromStorage(raw: String): WatchlistCategory =
+      when {
+        raw.equals("FUTURES", ignoreCase = true) || raw.equals("FUT", ignoreCase = true) -> FUTURES
+        raw.equals("OPTIONS", ignoreCase = true) || raw.equals("OPT", ignoreCase = true) -> OPTIONS
+        raw.equals("EQUITY", ignoreCase = true) -> NSE500
+        raw.equals("FO", ignoreCase = true) || raw.equals("FNO", ignoreCase = true) || raw.equals("DERIVATIVE_FO", ignoreCase = true) -> DERIVATIVE_FO
+        else -> entries.firstOrNull { it.name.equals(raw, ignoreCase = true) } ?: NSE500
+      }
+  }
+}
+
+enum class ScreenerFilter(val label: String) {
+  ALL("Top 20 Reconfirmed"),
+  BUY("BUY Only"),
+  SELL("SELL Only"),
+  NSE500("Stocks (NSE 500)"),
+  FUTURES("Futures"),
+  OPTIONS("Options"),
+  INDEX("Indices"),
+  COMMODITY("MCX Commodity"),
+  DERIVATIVE_FO("Equity F&O");
+}
+
+enum class AlertConditionType(val label: String) {
+  ABOVE("Price Above"),
+  BELOW("Price Below"),
+  MTF_SIGNAL("AI 5m+15m Signal"),
+  TRAP_HUNT("SL Hunt / Trap");
+
+  companion object {
+    fun fromStorage(raw: String): AlertConditionType =
+      entries.firstOrNull { it.name.equals(raw, ignoreCase = true) } ?: ABOVE
+  }
 }
 
 enum class TradeSide(val label: String) {
@@ -41,6 +92,32 @@ enum class TradeSide(val label: String) {
     fun fromStorage(raw: String): TradeSide =
       if (raw.equals("SELL", ignoreCase = true)) SELL else BUY
   }
+}
+
+enum class SmartApiOrderVariety(val apiValue: String, val label: String) {
+  NORMAL("NORMAL", "Normal"),
+  STOPLOSS("STOPLOSS", "StopLoss"),
+  AMO("AMO", "AMO"),
+  ROBO("ROBO", "ROBO"),
+}
+
+enum class SmartApiProductType(val apiValue: String, val label: String) {
+  INTRADAY("INTRADAY", "Intraday (MIS)"),
+  DELIVERY("DELIVERY", "Delivery (CNC)"),
+  CARRYFORWARD("CARRYFORWARD", "CarryForward (NRML)"),
+  MARGIN("MARGIN", "Margin"),
+}
+
+enum class SmartApiOrderType(val apiValue: String, val label: String) {
+  MARKET("MARKET", "Market"),
+  LIMIT("LIMIT", "Limit"),
+  STOPLOSS_LIMIT("STOPLOSS_LIMIT", "SL-Limit"),
+  STOPLOSS_MARKET("STOPLOSS_MARKET", "SL-Market"),
+}
+
+enum class SmartApiOrderDuration(val apiValue: String, val label: String) {
+  DAY("DAY", "DAY"),
+  IOC("IOC", "IOC"),
 }
 
 enum class OrderStatus(val label: String) {

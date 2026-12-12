@@ -54,6 +54,62 @@ class SmcAndWebSocketTest {
   }
 
   @Test
+  fun parseBinaryPacketDecodesSnapQuoteMode3WithBestFiveDepthAndOi() {
+    val buffer = ByteBuffer.allocate(379).order(ByteOrder.LITTLE_ENDIAN)
+    buffer.put(3.toByte()) // Mode 3 Snap Quote
+    buffer.put(2.toByte()) // ExchangeType 2 (NFO)
+    val tokenBytes = "46823".encodeToByteArray()
+    buffer.put(tokenBytes)
+    buffer.put(ByteArray(25 - tokenBytes.size))
+    buffer.putLong(101L) // sequence
+    buffer.putLong(1_765_445_800_000L) // exchange ts
+    buffer.putLong(2_460_000L) // LTP 24600.00
+    buffer.putLong(75L) // LTQ
+    buffer.putLong(2_458_000L) // ATP
+    buffer.putLong(950_000L) // Volume
+    buffer.putDouble(12000.0) // totalBuyQty
+    buffer.putDouble(9500.0) // totalSellQty
+    buffer.putLong(2_450_000L) // dayOpen
+    buffer.putLong(2_465_000L) // dayHigh
+    buffer.putLong(2_448_000L) // dayLow
+    buffer.putLong(2_452_000L) // prevClose
+    buffer.putLong(1_765_445_799_000L) // lastTradedTs (123..130)
+    buffer.putLong(4_250_000L) // openInterest (131..138)
+    buffer.putDouble(0.0) // oiChangePct dummy (139..146)
+
+    // 5 Buy levels + 5 Sell levels (20 bytes each starting at 147)
+    for (i in 0 until 5) {
+      buffer.putShort(0) // flag
+      buffer.putLong(100L + i * 50) // qty
+      buffer.putLong(2_459_900L - i * 500L) // bid price
+      buffer.putShort((2 + i).toShort()) // orders
+    }
+    for (i in 0 until 5) {
+      buffer.putShort(1) // flag
+      buffer.putLong(80L + i * 40) // qty
+      buffer.putLong(2_460_100L + i * 500L) // ask price
+      buffer.putShort((3 + i).toShort()) // orders
+    }
+    buffer.putLong(2_700_000L) // upperCircuit (347..354)
+    buffer.putLong(2_200_000L) // lowerCircuit (355..362)
+    buffer.putLong(2_627_700L) // week52High (363..370)
+    buffer.putLong(2_128_100L) // week52Low (371..378)
+
+    val parsed = SmartApiWebSocketAdapter.parseBinaryPacket(buffer.array())
+    assertNotNull(parsed)
+    assertEquals(3, parsed!!.subscriptionMode)
+    assertEquals(4_250_000L, parsed.openInterest)
+    assertEquals(5, parsed.bestFiveBuy.size)
+    assertEquals(5, parsed.bestFiveSell.size)
+    assertEquals(24599.00, parsed.bestFiveBuy[0].price, 0.001)
+    assertEquals(24601.00, parsed.bestFiveSell[0].price, 0.001)
+    assertEquals(27000.00, parsed.upperCircuit, 0.001)
+    assertEquals(22000.00, parsed.lowerCircuit, 0.001)
+    assertEquals(26277.00, parsed.week52High, 0.001)
+    assertEquals(21281.00, parsed.week52Low, 0.001)
+  }
+
+  @Test
   fun structureAgentDetectsBosAndChoch() {
     val baseTs = 1_765_440_000_000L
     // Build deterministic swing sequence:

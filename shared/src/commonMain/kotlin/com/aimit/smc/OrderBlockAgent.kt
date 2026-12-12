@@ -97,7 +97,41 @@ class OrderBlockAgent(
       }
     }
 
-    return results.sortedByDescending { it.candleTimestampMs }.take(20)
+    val snap = TechnicalIndicatorEngine.computeSnapshot(candles)
+    val latest = candles.last()
+    val maDir =
+      when {
+        snap.multiMaBullishAligned -> SmcDirection.BULLISH
+        snap.multiMaBearishAligned -> SmcDirection.BEARISH
+        else -> SmcDirection.NEUTRAL
+      }
+    val maLabel =
+      when (maDir) {
+        SmcDirection.BULLISH -> "Multi-MA Bullish (EMA9>21>50)"
+        SmcDirection.BEARISH -> "Multi-MA Bearish (EMA9<21<50)"
+        SmcDirection.NEUTRAL -> "Multi-MA Mixed"
+      }
+    results.add(
+      AgentResultItem(
+        resultId = "${name}_${token}_${timeframe}_PIVOT_MA_${latest.timestampMs}",
+        agentName = name,
+        token = token,
+        timeframe = timeframe,
+        zoneType = SmcZoneType.PIVOT_MA,
+        direction = maDir,
+        priceLevel = snap.pivots.pivot,
+        zoneHigh = snap.pivots.r1,
+        zoneLow = snap.pivots.s1,
+        confidence = if (maDir == SmcDirection.NEUTRAL) 0.55 else 0.76,
+        status = ZoneStatus.ACTIVE,
+        candleTimestampMs = latest.timestampMs,
+        summary =
+          "$maLabel • Pivot ${format2(snap.pivots.pivot)} (R1 ${format2(snap.pivots.r1)} / S1 ${format2(snap.pivots.s1)})",
+        createdAt = now,
+      )
+    )
+
+    return results.sortedByDescending { it.candleTimestampMs }.take(22)
   }
 
   private fun format2(v: Double): String {

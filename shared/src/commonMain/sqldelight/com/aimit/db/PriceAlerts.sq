@@ -1,0 +1,43 @@
+CREATE TABLE price_alerts (
+    alert_id TEXT NOT NULL PRIMARY KEY,
+    token TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    exch_seg TEXT NOT NULL,
+    condition_type TEXT NOT NULL,
+    target_price REAL NOT NULL DEFAULT 0.0,
+    is_active INTEGER NOT NULL DEFAULT 1,
+    is_triggered INTEGER NOT NULL DEFAULT 0,
+    triggered_message TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    triggered_at INTEGER
+);
+
+CREATE INDEX idx_price_alerts_active ON price_alerts(is_active, is_triggered, created_at DESC);
+
+upsertAlert:
+INSERT OR REPLACE INTO price_alerts (
+    alert_id, token, symbol, exch_seg, condition_type, target_price, is_active, is_triggered, triggered_message, created_at, triggered_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+
+getAllAlerts:
+SELECT * FROM price_alerts
+ORDER BY is_triggered ASC, created_at DESC;
+
+getActiveAlerts:
+SELECT * FROM price_alerts
+WHERE is_active = 1 AND is_triggered = 0
+ORDER BY created_at DESC;
+
+markAlertTriggered:
+UPDATE price_alerts
+SET is_triggered = 1, is_active = 0, triggered_message = ?, triggered_at = ?
+WHERE alert_id = ?;
+
+toggleAlertActive:
+UPDATE price_alerts
+SET is_active = ?
+WHERE alert_id = ?;
+
+deleteAlert:
+DELETE FROM price_alerts
+WHERE alert_id = ?;

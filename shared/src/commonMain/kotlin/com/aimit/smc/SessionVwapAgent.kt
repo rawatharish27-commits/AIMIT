@@ -27,19 +27,31 @@ class SessionVwapAgent : SmcAgent {
       volSum += weight
     }
 
-    val vwap = if (volSum > 0.0) pvSum / volSum else latest.close
-    val ema9 = computeEma(window.map { it.close }, period = 9)
-    val ema21 = computeEma(window.map { it.close }, period = 21)
+    val snap = TechnicalIndicatorEngine.computeSnapshot(candles)
+    val vwap = snap.vwap
+    val ema9 = snap.ema9
+    val ema21 = snap.ema21
 
     val diffPct = if (vwap > 0.0) ((latest.close - vwap) / vwap) * 100.0 else 0.0
+    val rsiBull = snap.rsi14 in 48.0..76.0
+    val rsiBear = snap.rsi14 in 24.0..52.0
+    val macdBull = snap.macd.histogram >= 0.0 || snap.macd.macdLine >= snap.macd.signalLine
+    val macdBear = snap.macd.histogram <= 0.0 || snap.macd.macdLine <= snap.macd.signalLine
+
     val direction =
       when {
-        latest.close > vwap && ema9 >= ema21 -> SmcDirection.BULLISH
-        latest.close < vwap && ema9 <= ema21 -> SmcDirection.BEARISH
+        latest.close > vwap && ema9 >= ema21 && rsiBull && macdBull -> SmcDirection.BULLISH
+        latest.close < vwap && ema9 <= ema21 && rsiBear && macdBear -> SmcDirection.BEARISH
+        latest.close > vwap && ema9 > ema21 -> SmcDirection.BULLISH
+        latest.close < vwap && ema9 < ema21 -> SmcDirection.BEARISH
         else -> SmcDirection.NEUTRAL
       }
 
-    val confidence = (0.52 + abs(diffPct) * 0.4).coerceIn(0.52, 0.88)
+    val confluenceBonus =
+      if ((direction == SmcDirection.BULLISH && rsiBull && macdBull) ||
+        (direction == SmcDirection.BEARISH && rsiBear && macdBear)
+      ) 0.12 else 0.0
+    val confidence = (0.54 + abs(diffPct) * 0.4 + confluenceBonus).coerceIn(0.52, 0.90)
     val now = currentTimeMillis()
 
     return listOf(
@@ -56,7 +68,8 @@ class SessionVwapAgent : SmcAgent {
         confidence = confidence,
         status = ZoneStatus.ACTIVE,
         candleTimestampMs = latest.timestampMs,
-        summary = "VWAP ${format2(vwap)} (${if (diffPct >= 0) "+" else ""}${format2(diffPct)}%)",
+        summary =
+          "VWAP ${format2(vwap)} (${if (diffPct >= 0) "+" else ""}${format2(diffPct)}%) • RSI ${snap.rsi14.roundToInt()} • MACD ${format2(snap.macd.histogram)}",
         createdAt = now,
       )
     )

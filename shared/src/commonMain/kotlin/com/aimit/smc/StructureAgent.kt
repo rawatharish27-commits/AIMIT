@@ -118,7 +118,18 @@ class StructureAgent(
       }
     }
 
-    return results.sortedByDescending { it.candleTimestampMs }.take(25)
+    val sequenceTags = TechnicalIndicatorEngine.computeSwingSequence(candles, swingLookback).takeLast(4)
+    val paPattern = TechnicalIndicatorEngine.detectPriceActionPattern(candles)
+    val seqText = if (sequenceTags.isNotEmpty()) sequenceTags.joinToString("→") { it.label } else "--"
+
+    return results
+      .map { item ->
+        item.copy(
+          summary = "${item.summary} • Struct [$seqText] • PA: $paPattern"
+        )
+      }
+      .sortedByDescending { it.candleTimestampMs }
+      .take(25)
   }
 
   private fun isSwingHigh(candles: List<CandlePoint>, idx: Int): Boolean {

@@ -27,6 +27,13 @@ WHERE symbol LIKE '%' || ? || '%' OR name LIKE '%' || ? || '%'
 ORDER BY symbol ASC
 LIMIT 100;
 
+getDerivativesFromMaster:
+SELECT * FROM instruments
+WHERE (exch_seg IN ('NFO', 'BFO') AND instrument_type IN ('FUTIDX', 'FUTSTK', 'OPTIDX'))
+   OR (exch_seg = 'MCX' AND instrument_type IN ('FUTCOM', 'OPTFUT'))
+ORDER BY symbol ASC
+LIMIT 120;
+
 countInstruments:
 SELECT COUNT(*) FROM instruments;
 

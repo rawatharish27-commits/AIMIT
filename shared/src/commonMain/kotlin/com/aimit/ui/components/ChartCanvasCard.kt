@@ -7,6 +7,8 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -50,6 +52,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -71,7 +74,7 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
-private val SUPPORTED_TIMEFRAMES = listOf("5m", "15m", "1h", "1d")
+private val SUPPORTED_TIMEFRAMES = listOf("1m", "5m", "15m", "1h", "1d")
 
 @Composable
 fun ChartCanvasCard(
@@ -85,6 +88,7 @@ fun ChartCanvasCard(
   onTimeframeSelect: (String) -> Unit,
   onConfigureCredentialsClick: () -> Unit,
   onSyncNowClick: () -> Unit,
+  onSyncFiveYearClick: (() -> Unit)? = null,
   latestSignal: ResearchSignal? = null,
   chartHeight: Dp = 248.dp,
   modifier: Modifier = Modifier,
@@ -117,7 +121,8 @@ fun ChartCanvasCard(
       ) {
         Row(
           modifier =
-            Modifier.clip(RoundedCornerShape(8.dp))
+            Modifier.weight(1f)
+              .clip(RoundedCornerShape(8.dp))
               .clickable(onClick = onInstrumentPickerClick)
               .padding(horizontal = 4.dp, vertical = 4.dp)
               .testTag("instrument_selector_button"),
@@ -134,6 +139,8 @@ fun ChartCanvasCard(
             text = "${settings.selectedSymbol} • ${settings.selectedExchange}",
             style = MaterialTheme.typography.titleMedium,
             color = AimitColors.TextPrimary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
           )
           Icon(
             imageVector = Icons.Outlined.KeyboardArrowDown,
@@ -143,7 +150,10 @@ fun ChartCanvasCard(
           )
         }
 
+        Spacer(modifier = Modifier.width(6.dp))
+
         Row(
+          modifier = Modifier.horizontalScroll(rememberScrollState()),
           horizontalArrangement = Arrangement.spacedBy(4.dp),
           verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -173,6 +183,25 @@ fun ChartCanvasCard(
                 fontSize = 10.sp,
                 fontWeight = FontWeight.Bold,
                 color = if (selected) AimitColors.CyanAccent else AimitColors.TextMuted,
+              )
+            }
+          }
+          if (onSyncFiveYearClick != null) {
+            Box(
+              modifier =
+                Modifier.clip(RoundedCornerShape(5.dp))
+                  .background(AimitColors.EmeraldBull.copy(alpha = 0.14f))
+                  .border(1.dp, AimitColors.EmeraldBull.copy(alpha = 0.55f), RoundedCornerShape(5.dp))
+                  .clickable(enabled = !isSyncing, onClick = onSyncFiveYearClick)
+                  .padding(horizontal = 7.dp, vertical = 3.dp)
+                  .testTag("sync_5y_mtf_button")
+            ) {
+              Text(
+                text = "5Y MTF",
+                fontFamily = monoFont,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold,
+                color = AimitColors.EmeraldBull,
               )
             }
           }
@@ -381,14 +410,18 @@ fun ChartCanvasCard(
                       SmcZoneType.BOS,
                       SmcZoneType.CHOCH,
                       SmcZoneType.BSL,
-                      SmcZoneType.SSL -> {
+                      SmcZoneType.SSL,
+                      SmcZoneType.TRAP_HUNT -> {
                         if (zone.priceLevel in minPrice..maxPrice) {
                           val yLevel =
                             candleAreaHeight -
                               (((zone.priceLevel - minPrice) / priceRange) * candleAreaHeight)
                                 .toFloat()
                           val lineColor =
-                            if (zone.zoneType == SmcZoneType.BSL || zone.zoneType == SmcZoneType.SSL) {
+                            if (zone.zoneType == SmcZoneType.BSL ||
+                              zone.zoneType == SmcZoneType.SSL ||
+                              zone.zoneType == SmcZoneType.TRAP_HUNT
+                            ) {
                               AimitColors.AmberWait.copy(alpha = 0.65f)
                             } else {
                               zoneColor.copy(alpha = 0.55f)
@@ -404,7 +437,8 @@ fun ChartCanvasCard(
                       }
                       SmcZoneType.REGIME,
                       SmcZoneType.ORDER_FLOW,
-                      SmcZoneType.VWAP_BIAS -> Unit
+                      SmcZoneType.VWAP_BIAS,
+                      SmcZoneType.PIVOT_MA -> Unit
                     }
                   }
 
@@ -691,7 +725,61 @@ fun ChartCanvasCard(
         }
       }
 
-      // Bottom sync footer bar
+      // Multi-Timeframe Live Strip (1m / 5m / 15m / 1h / 1d bias + stored candle depth)
+      if (latestSignal != null && latestSignal.mtfMatrix.isNotEmpty()) {
+        Row(
+          modifier =
+            Modifier.fillMaxWidth()
+              .background(AimitColors.ObsidianVoid.copy(alpha = 0.85f))
+              .horizontalScroll(rememberScrollState())
+              .padding(horizontal = 10.dp, vertical = 5.dp)
+              .testTag("chart_mtf_strip"),
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          Text(
+            text = "MTF:",
+            fontFamily = monoFont,
+            fontSize = 9.sp,
+            fontWeight = FontWeight.Bold,
+            color = AimitColors.CyanAccent,
+          )
+          latestSignal.mtfMatrix.forEach { tfSum ->
+            val tfColor =
+              when (tfSum.bias) {
+                ResearchSignalAction.BUY -> AimitColors.EmeraldBull
+                ResearchSignalAction.SELL -> AimitColors.CrimsonBear
+                ResearchSignalAction.WAIT -> AimitColors.TextMuted
+              }
+            Row(
+              modifier =
+                Modifier.background(tfColor.copy(alpha = 0.12f), RoundedCornerShape(4.dp))
+                  .border(1.dp, tfColor.copy(alpha = 0.4f), RoundedCornerShape(4.dp))
+                  .clickable { onTimeframeSelect(tfSum.timeframe) }
+                  .padding(horizontal = 6.dp, vertical = 2.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+              Text(
+                text = tfSum.timeframe.uppercase(),
+                fontFamily = monoFont,
+                fontSize = 9.sp,
+                fontWeight = FontWeight.Bold,
+                color = AimitColors.TextPrimary,
+              )
+              Text(
+                text = "${tfSum.bias.label}(${tfSum.candlesCount})",
+                fontFamily = monoFont,
+                fontSize = 9.sp,
+                fontWeight = FontWeight.Bold,
+                color = tfColor,
+              )
+            }
+          }
+        }
+      }
+
+      // Bottom sync footer bar (weight(1f) + ellipsis prevents Screenshot 2 text clipping)
       Row(
         modifier =
           Modifier.fillMaxWidth()
@@ -706,14 +794,19 @@ fun ChartCanvasCard(
             else settings.lastSyncStatus,
           fontFamily = monoFont,
           fontSize = 10.sp,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
           color =
             if (settings.feedStatus == FeedStatus.LIVE) AimitColors.EmeraldBull
             else AimitColors.TextMuted,
+          modifier = Modifier.weight(1f).padding(end = 8.dp),
         )
         Text(
-          text = "${candles.size} CANDLES",
+          text = "${settings.selectedSymbol} • ${candles.size} BARS",
           fontFamily = monoFont,
           fontSize = 10.sp,
+          maxLines = 1,
+          softWrap = false,
           fontWeight = FontWeight.SemiBold,
           color = if (candles.isEmpty()) AimitColors.TextMuted else AimitColors.EmeraldBull,
         )

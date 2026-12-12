@@ -24,11 +24,13 @@ class OrderFlowAgent(
     timeframe: String,
     candles: List<CandlePoint>,
     latestTick: LiveMarketTick? = null,
+    previousOpenInterest: Long = 0L,
   ): List<AgentResultItem> {
     if (candles.isEmpty()) return emptyList()
 
     val window = candles.takeLast(lookback)
     val latest = window.last()
+    val snap = TechnicalIndicatorEngine.computeSnapshot(candles, latestTick, previousOpenInterest)
 
     var buyPressure = 0.0
     var sellPressure = 0.0
@@ -47,7 +49,6 @@ class OrderFlowAgent(
     val totalCandleVol = (buyPressure + sellPressure).coerceAtLeast(1.0)
     val candleDeltaRatio = (buyPressure - sellPressure) / totalCandleVol
 
-    // Blend live SmartStream Mode-2 Order Book imbalance when available
     val bookDeltaRatio =
       if (latestTick != null && (latestTick.totalBuyQty + latestTick.totalSellQty) > 0.0) {
         val totalBook = latestTick.totalBuyQty + latestTick.totalSellQty
@@ -60,19 +61,33 @@ class OrderFlowAgent(
       if (bookDeltaRatio != null) candleDeltaRatio * 0.65 + bookDeltaRatio * 0.35
       else candleDeltaRatio
 
+    val oiBoost =
+      when (snap.oiBuildup) {
+        OiBuildupType.LONG_BUILDUP, OiBuildupType.SHORT_COVERING -> 0.08
+        OiBuildupType.SHORT_BUILDUP, OiBuildupType.LONG_UNWINDING -> -0.08
+        OiBuildupType.NEUTRAL -> 0.0
+      }
+
+    val finalScore = combinedDelta + oiBoost
     val direction =
       when {
-        combinedDelta >= 0.10 -> SmcDirection.BULLISH
-        combinedDelta <= -0.10 -> SmcDirection.BEARISH
+        finalScore >= 0.10 -> SmcDirection.BULLISH
+        finalScore <= -0.10 -> SmcDirection.BEARISH
         else -> SmcDirection.NEUTRAL
       }
 
     val deltaPct = (combinedDelta * 100.0).roundToInt()
-    val confidence = (0.50 + abs(combinedDelta) * 0.85).coerceIn(0.50, 0.94)
+    val volMult = ((snap.volumeSpikeRatio * 10.0).roundToInt() / 10.0)
+    val confidence =
+      (0.52 + abs(finalScore) * 0.78 + if (snap.volumeSpikeRatio >= 1.25) 0.06 else 0.0)
+        .coerceIn(0.50, 0.94)
     val now = currentTimeMillis()
 
     val bookNote =
-      if (bookDeltaRatio != null) " • Book ${(bookDeltaRatio * 100).roundToInt()}%"
+      if (bookDeltaRatio != null) " • Depth ${(bookDeltaRatio * 100).roundToInt()}%"
+      else ""
+    val oiNote =
+      if (snap.openInterest > 0L) " • OI ${snap.openInterest} (${snap.oiBuildup.label})"
       else ""
 
     return listOf(
@@ -89,7 +104,7 @@ class OrderFlowAgent(
         confidence = confidence,
         status = ZoneStatus.ACTIVE,
         candleTimestampMs = latest.timestampMs,
-        summary = "Delta ${if (deltaPct >= 0) "+" else ""}$deltaPct%$bookNote",
+        summary = "Delta ${if (deltaPct >= 0) "+" else ""}$deltaPct% • Vol ${volMult}x$bookNote$oiNote",
         createdAt = now,
       )
     )

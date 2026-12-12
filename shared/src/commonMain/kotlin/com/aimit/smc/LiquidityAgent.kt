@@ -153,7 +153,31 @@ class LiquidityAgent(
       }
     }
 
-    return results.distinctBy { it.resultId }.sortedByDescending { it.candleTimestampMs }.take(20)
+    val (trapType, trapLevel) = TechnicalIndicatorEngine.detectTrapAndSlHunt(candles)
+    if (trapType != TrapType.NONE && trapLevel != null) {
+      val trapDir =
+        if (trapType == TrapType.BEAR_TRAP) SmcDirection.BULLISH else SmcDirection.BEARISH
+      results.add(
+        AgentResultItem(
+          resultId = "${name}_${token}_${timeframe}_TRAP_${latestCandle.timestampMs}",
+          agentName = name,
+          token = token,
+          timeframe = timeframe,
+          zoneType = SmcZoneType.TRAP_HUNT,
+          direction = trapDir,
+          priceLevel = trapLevel,
+          zoneHigh = maxOf(trapLevel, latestCandle.high),
+          zoneLow = minOf(trapLevel, latestCandle.low),
+          confidence = 0.84,
+          status = ZoneStatus.ACTIVE,
+          candleTimestampMs = latestCandle.timestampMs,
+          summary = "${trapType.label} near ${format2(trapLevel)}",
+          createdAt = now,
+        )
+      )
+    }
+
+    return results.distinctBy { it.resultId }.sortedByDescending { it.candleTimestampMs }.take(22)
   }
 
   private fun isSwingHigh(candles: List<CandlePoint>, idx: Int): Boolean {

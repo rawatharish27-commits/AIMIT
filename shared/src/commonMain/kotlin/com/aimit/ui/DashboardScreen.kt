@@ -5,6 +5,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -32,7 +33,9 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Key
+import androidx.compose.material.icons.outlined.NotificationsActive
 import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.outlined.SwapHoriz
 import androidx.compose.material.icons.outlined.Sync
 import androidx.compose.material3.AlertDialog
@@ -66,6 +69,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -73,21 +77,32 @@ import com.aimit.domain.model.AppSettingsState
 import com.aimit.domain.model.DashboardUiState
 import com.aimit.domain.model.FeedStatus
 import com.aimit.domain.model.InstrumentItem
+import com.aimit.domain.model.PriceAlertItem
 import com.aimit.domain.model.ResearchSignalAction
 import com.aimit.domain.model.TerminalModule
 import com.aimit.domain.model.TerminalTab
 import com.aimit.domain.model.TradeSide
 import com.aimit.domain.model.TradingMode
 import com.aimit.smc.SmcZoneType
+import com.aimit.ui.components.AgentProcessPipelineCard
 import com.aimit.ui.components.AiTradePromptBanner
 import com.aimit.ui.components.ChartCanvasCard
+import com.aimit.ui.components.IndexMarqueeTicker
 import com.aimit.ui.components.ModuleGrid
 import com.aimit.ui.components.ResearchResultCard
 import com.aimit.ui.components.SmcZonesCard
+import com.aimit.ui.components.TickDepthCard
+import com.aimit.ui.components.TopFiveScreenerPreviewCard
+import com.aimit.ui.screens.AlertsScreen
+import com.aimit.ui.screens.OrderWindowScreen
 import com.aimit.ui.screens.PaperTradingScreen
+import com.aimit.ui.screens.PortfolioScreen
+import com.aimit.ui.screens.ScreenerScreen
+import com.aimit.ui.screens.WatchlistScreen
 import com.aimit.ui.theme.AimitColors
 import com.aimit.ui.theme.LocalMonoFontFamily
 import com.aimit.viewmodel.DashboardViewModel
+import kotlin.math.abs
 
 @Composable
 fun DashboardScreen(
@@ -111,12 +126,12 @@ fun DashboardScreen(
       val scrollState = rememberScrollState()
 
       Column(
-        modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 14.dp),
+        modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 10.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
       ) {
         Column(
-          modifier = Modifier.fillMaxWidth().widthIn(max = 1120.dp),
-          verticalArrangement = Arrangement.spacedBy(14.dp),
+          modifier = Modifier.fillMaxSize().widthIn(max = 1140.dp),
+          verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
           DashboardHeader(
             uiState = uiState,
@@ -124,9 +139,25 @@ fun DashboardScreen(
             onTabSelected = viewModel::switchTab,
             onModeClick = viewModel::onModeBadgeClicked,
             onFeedClick = viewModel::toggleLiveFeed,
+            onBgServiceToggle = { viewModel.toggleBackgroundService(!uiState.isBackgroundServiceEnabled) },
             onCredentialsClick = viewModel::openCredentialsDialog,
             onSyncClick = { viewModel.syncMarketData() },
           )
+
+          IndexMarqueeTicker(
+            quotes = uiState.marqueeQuotes,
+            onQuoteClick = viewModel::selectMarqueeQuote,
+            onRefreshClick = viewModel::refreshMarqueeQuotes,
+          )
+
+          AnimatedVisibility(visible = uiState.latestTriggeredAlertBanner != null) {
+            uiState.latestTriggeredAlertBanner?.let { alert ->
+              TriggeredAlertToastBanner(
+                alert = alert,
+                onDismiss = viewModel::dismissAlertBanner,
+              )
+            }
+          }
 
           AnimatedVisibility(visible = uiState.errorMessage != null) {
             uiState.errorMessage?.let { error ->
@@ -141,109 +172,346 @@ fun DashboardScreen(
             latestSignal = uiState.latestSignal,
             dismissedSignalId = uiState.dismissedAiPromptSignalId,
             onTakeAiTrade = { sig ->
-              viewModel.executePaperOrder(
+              viewModel.openOrderWindowWithDraft(
+                symbol = sig.symbol,
+                token = sig.token,
+                exchangeSegment = uiState.settings.selectedExchange,
                 side = if (sig.action == ResearchSignalAction.BUY) TradeSide.BUY else TradeSide.SELL,
-                quantity = 25L,
+                entryPrice = sig.entryPrice,
                 stopLoss = sig.stopLoss,
                 targetPrice = sig.targetPrice,
-                signalSource = "AI_SIGNAL",
+                sourceLabel = "AI Signal (${sig.timeframe})",
               )
             },
             onDismiss = viewModel::dismissAiPrompt,
           )
 
-          when (uiState.currentTab) {
-            TerminalTab.DASHBOARD -> {
-              Column(
-                modifier = Modifier.fillMaxSize().verticalScroll(scrollState),
-                verticalArrangement = Arrangement.spacedBy(14.dp),
-              ) {
-                if (isWideLayout) {
-                  Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(16.dp),
-                    verticalAlignment = Alignment.Top,
-                  ) {
-                    Column(
-                      modifier = Modifier.weight(1.35f),
-                      verticalArrangement = Arrangement.spacedBy(14.dp),
+          Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+            when (uiState.currentTab) {
+              TerminalTab.DASHBOARD -> {
+                Column(
+                  modifier = Modifier.fillMaxSize().verticalScroll(scrollState),
+                  verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                  if (isWideLayout) {
+                    Row(
+                      modifier = Modifier.fillMaxWidth(),
+                      horizontalArrangement = Arrangement.spacedBy(14.dp),
+                      verticalAlignment = Alignment.Top,
                     ) {
-                      ChartCanvasCard(
-                        settings = uiState.settings,
-                        candles = uiState.candles,
-                        liveQuote = uiState.liveQuote,
-                        smcZones = uiState.smcZones,
-                        isSyncing = uiState.isSyncing,
-                        syncProgressMessage = uiState.syncProgressMessage,
-                        onInstrumentPickerClick = viewModel::openInstrumentPicker,
-                        onTimeframeSelect = viewModel::selectTimeframe,
-                        onConfigureCredentialsClick = viewModel::openCredentialsDialog,
-                        onSyncNowClick = { viewModel.syncMarketData() },
-                        latestSignal = uiState.latestSignal,
-                        chartHeight = 320.dp,
-                      )
-                      SmcZonesCard(zones = uiState.smcZones)
-                      ResearchResultCard(
-                        researchResult = uiState.researchResult,
-                        metrics = uiState.metrics,
-                        isDatabaseReady = uiState.isDatabaseReady,
-                      )
-                    }
+                      Column(
+                        modifier = Modifier.weight(1.35f),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                      ) {
+                        ChartCanvasCard(
+                          settings = uiState.settings,
+                          candles = uiState.candles,
+                          liveQuote = uiState.liveQuote,
+                          smcZones = uiState.smcZones,
+                          isSyncing = uiState.isSyncing,
+                          syncProgressMessage = uiState.syncProgressMessage,
+                          onInstrumentPickerClick = viewModel::openInstrumentPicker,
+                          onTimeframeSelect = viewModel::selectTimeframe,
+                          onConfigureCredentialsClick = viewModel::openCredentialsDialog,
+                          onSyncNowClick = { viewModel.syncMarketData() },
+                          onSyncFiveYearClick = viewModel::syncFiveYearHistory,
+                          latestSignal = uiState.latestSignal,
+                          chartHeight = 320.dp,
+                        )
+                        AgentProcessPipelineCard(
+                          latestSignal = uiState.latestSignal,
+                          hasCandles = uiState.candles.isNotEmpty(),
+                          onRunAnalysisNow = viewModel::runAiAnalysisNow,
+                        )
+                        TickDepthCard(
+                          liveQuote = uiState.liveQuote,
+                          recentTicks = uiState.recentTicks,
+                          rateLimiter = uiState.rateLimiter,
+                          hasJwtSession = uiState.settings.hasJwtSession,
+                          onFetchRestQuote = viewModel::fetchRestMarketQuote,
+                        )
+                      }
 
-                    Column(
-                      modifier = Modifier.weight(1f),
-                      verticalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                      Text(
-                        text = "TERMINAL MODULES",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = AimitColors.TextMuted,
-                      )
-                      ModuleGrid(
-                        columns = 2,
-                        onModuleClick = viewModel::onModuleClicked,
-                      )
+                      Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                      ) {
+                        ResearchResultCard(
+                          researchResult = uiState.researchResult,
+                          metrics = uiState.metrics,
+                          isDatabaseReady = uiState.isDatabaseReady,
+                          latestSignal = uiState.latestSignal,
+                          onExecuteSignalClick = {
+                            val r = uiState.researchResult
+                            if (r.action != ResearchSignalAction.WAIT) {
+                              viewModel.openOrderWindowWithDraft(
+                                symbol = uiState.settings.selectedSymbol,
+                                token = uiState.settings.selectedToken,
+                                exchangeSegment = uiState.settings.selectedExchange,
+                                side = if (r.action == ResearchSignalAction.BUY) TradeSide.BUY else TradeSide.SELL,
+                                entryPrice = r.entryPrice ?: (uiState.liveQuote?.ltp ?: 0.0),
+                                stopLoss = r.stopLoss,
+                                targetPrice = r.targetPrice,
+                                sourceLabel = "Research Signal (${uiState.settings.timeframe})",
+                              )
+                            }
+                          },
+                          onExecuteOptionClick = { optPlan ->
+                            viewModel.openOrderWindowWithDraft(
+                              symbol = optPlan.contractSymbol,
+                              token = optPlan.contractToken.ifBlank { uiState.settings.selectedToken },
+                              exchangeSegment = optPlan.exchangeSegment,
+                              side = TradeSide.BUY,
+                              entryPrice = optPlan.estimatedPremium,
+                              stopLoss = optPlan.optionStopLoss,
+                              targetPrice = optPlan.optionTarget1,
+                              sourceLabel = "Options Engine (${optPlan.optionRight} ${optPlan.strikePrice.toInt()})",
+                            )
+                          },
+                        )
+                        TopFiveScreenerPreviewCard(
+                          setups = uiState.screenerSetups,
+                          isScanning = uiState.isScanningScreener,
+                          onOpenFullScreener = { viewModel.switchTab(TerminalTab.SCREENER) },
+                          onScanNow = { viewModel.scanScreener(fetchFromRemote = true) },
+                          onExecuteSetup = { setup ->
+                            viewModel.openOrderWindowWithDraft(
+                              symbol = setup.symbol,
+                              token = setup.token,
+                              exchangeSegment = setup.exchangeSegment,
+                              side = if (setup.action == ResearchSignalAction.BUY) TradeSide.BUY else TradeSide.SELL,
+                              entryPrice = setup.entryPrice,
+                              stopLoss = setup.stopLoss,
+                              targetPrice = setup.targetPrice,
+                              sourceLabel = "Cyclical Screener #${setup.rank}",
+                            )
+                          },
+                        )
+                        SmcZonesCard(zones = uiState.smcZones)
+                        ModuleGrid(
+                          columns = 2,
+                          onModuleClick = viewModel::onModuleClicked,
+                        )
+                      }
                     }
+                  } else {
+                    ChartCanvasCard(
+                      settings = uiState.settings,
+                      candles = uiState.candles,
+                      liveQuote = uiState.liveQuote,
+                      smcZones = uiState.smcZones,
+                      isSyncing = uiState.isSyncing,
+                      syncProgressMessage = uiState.syncProgressMessage,
+                      onInstrumentPickerClick = viewModel::openInstrumentPicker,
+                      onTimeframeSelect = viewModel::selectTimeframe,
+                      onConfigureCredentialsClick = viewModel::openCredentialsDialog,
+                      onSyncNowClick = { viewModel.syncMarketData() },
+                      onSyncFiveYearClick = viewModel::syncFiveYearHistory,
+                      latestSignal = uiState.latestSignal,
+                      chartHeight = 240.dp,
+                    )
+
+                    ResearchResultCard(
+                      researchResult = uiState.researchResult,
+                      metrics = uiState.metrics,
+                      isDatabaseReady = uiState.isDatabaseReady,
+                      latestSignal = uiState.latestSignal,
+                      onExecuteSignalClick = {
+                        val r = uiState.researchResult
+                        if (r.action != ResearchSignalAction.WAIT) {
+                          viewModel.openOrderWindowWithDraft(
+                            symbol = uiState.settings.selectedSymbol,
+                            token = uiState.settings.selectedToken,
+                            exchangeSegment = uiState.settings.selectedExchange,
+                            side = if (r.action == ResearchSignalAction.BUY) TradeSide.BUY else TradeSide.SELL,
+                            entryPrice = r.entryPrice ?: (uiState.liveQuote?.ltp ?: 0.0),
+                            stopLoss = r.stopLoss,
+                            targetPrice = r.targetPrice,
+                            sourceLabel = "Research Signal (${uiState.settings.timeframe})",
+                          )
+                        }
+                      },
+                      onExecuteOptionClick = { optPlan ->
+                        viewModel.openOrderWindowWithDraft(
+                          symbol = optPlan.contractSymbol,
+                          token = optPlan.contractToken.ifBlank { uiState.settings.selectedToken },
+                          exchangeSegment = optPlan.exchangeSegment,
+                          side = TradeSide.BUY,
+                          entryPrice = optPlan.estimatedPremium,
+                          stopLoss = optPlan.optionStopLoss,
+                          targetPrice = optPlan.optionTarget1,
+                          sourceLabel = "Options Engine (${optPlan.optionRight} ${optPlan.strikePrice.toInt()})",
+                        )
+                      },
+                    )
+
+                    TopFiveScreenerPreviewCard(
+                      setups = uiState.screenerSetups,
+                      isScanning = uiState.isScanningScreener,
+                      onOpenFullScreener = { viewModel.switchTab(TerminalTab.SCREENER) },
+                      onScanNow = { viewModel.scanScreener(fetchFromRemote = true) },
+                      onExecuteSetup = { setup ->
+                        viewModel.openOrderWindowWithDraft(
+                          symbol = setup.symbol,
+                          token = setup.token,
+                          exchangeSegment = setup.exchangeSegment,
+                          side = if (setup.action == ResearchSignalAction.BUY) TradeSide.BUY else TradeSide.SELL,
+                          entryPrice = setup.entryPrice,
+                          stopLoss = setup.stopLoss,
+                          targetPrice = setup.targetPrice,
+                          sourceLabel = "Cyclical Screener #${setup.rank}",
+                        )
+                      },
+                    )
+
+                    AgentProcessPipelineCard(
+                      latestSignal = uiState.latestSignal,
+                      hasCandles = uiState.candles.isNotEmpty(),
+                      onRunAnalysisNow = viewModel::runAiAnalysisNow,
+                    )
+
+                    TickDepthCard(
+                      liveQuote = uiState.liveQuote,
+                      recentTicks = uiState.recentTicks,
+                      rateLimiter = uiState.rateLimiter,
+                      hasJwtSession = uiState.settings.hasJwtSession,
+                      onFetchRestQuote = viewModel::fetchRestMarketQuote,
+                    )
+
+                    SmcZonesCard(zones = uiState.smcZones)
+
+                    ModuleGrid(
+                      columns = 2,
+                      onModuleClick = viewModel::onModuleClicked,
+                    )
                   }
-                } else {
-                  ChartCanvasCard(
-                    settings = uiState.settings,
-                    candles = uiState.candles,
-                    liveQuote = uiState.liveQuote,
-                    smcZones = uiState.smcZones,
-                    isSyncing = uiState.isSyncing,
-                    syncProgressMessage = uiState.syncProgressMessage,
-                    onInstrumentPickerClick = viewModel::openInstrumentPicker,
-                    onTimeframeSelect = viewModel::selectTimeframe,
-                    onConfigureCredentialsClick = viewModel::openCredentialsDialog,
-                    onSyncNowClick = { viewModel.syncMarketData() },
-                    latestSignal = uiState.latestSignal,
-                    chartHeight = 244.dp,
-                  )
-
-                  SmcZonesCard(zones = uiState.smcZones)
-
-                  ModuleGrid(
-                    columns = 2,
-                    onModuleClick = viewModel::onModuleClicked,
-                  )
-
-                  ResearchResultCard(
-                    researchResult = uiState.researchResult,
-                    metrics = uiState.metrics,
-                    isDatabaseReady = uiState.isDatabaseReady,
-                  )
                 }
               }
-            }
-            TerminalTab.PAPER_TRADING -> {
-              PaperTradingScreen(
-                uiState = uiState,
-                onExecuteOrder = viewModel::executePaperOrder,
-                onClosePosition = viewModel::closeVirtualPosition,
-              )
+
+              TerminalTab.SCREENER -> {
+                ScreenerScreen(
+                  uiState = uiState,
+                  onSelectFilter = viewModel::onScreenerFilterSelected,
+                  onScanScreener = { viewModel.scanScreener(fetchFromRemote = true) },
+                  onOpenChart = { setup ->
+                    viewModel.selectInstrument(
+                      InstrumentItem(
+                        token = setup.token,
+                        symbol = setup.symbol,
+                        name = setup.symbol,
+                        expiry = "",
+                        strike = -1.0,
+                        lotSize = 1L,
+                        instrumentType = setup.category.name,
+                        exchangeSegment = setup.exchangeSegment,
+                        tickSize = 0.05,
+                      )
+                    )
+                    viewModel.switchTab(TerminalTab.DASHBOARD)
+                  },
+                  onExecuteSetup = { setup ->
+                    viewModel.openOrderWindowWithDraft(
+                      symbol = setup.symbol,
+                      token = setup.token,
+                      exchangeSegment = setup.exchangeSegment,
+                      side = if (setup.action == ResearchSignalAction.BUY) TradeSide.BUY else TradeSide.SELL,
+                      entryPrice = setup.entryPrice,
+                      stopLoss = setup.stopLoss,
+                      targetPrice = setup.targetPrice,
+                      sourceLabel = "Cyclical Screener #${setup.rank}",
+                    )
+                  },
+                )
+              }
+
+              TerminalTab.WATCHLIST -> {
+                WatchlistScreen(
+                  uiState = uiState,
+                  onSelectCategory = viewModel::onWatchlistCategorySelected,
+                  onQueryChange = viewModel::onWatchlistQueryChanged,
+                  onRefreshQuotes = viewModel::refreshMarqueeQuotes,
+                  onTogglePin = viewModel::toggleWatchlistPin,
+                  onOpenChart = viewModel::selectWatchlistItem,
+                  onQuickOrder = { item, side ->
+                    viewModel.openOrderWindowWithDraft(
+                      symbol = item.symbol,
+                      token = item.token,
+                      exchangeSegment = item.exchangeSegment,
+                      side = side,
+                      entryPrice = item.lastPrice,
+                      stopLoss = null,
+                      targetPrice = null,
+                      sourceLabel = "Watchlist (${item.category.label})",
+                    )
+                  },
+                  onQuickAlert = { item ->
+                    viewModel.selectWatchlistItem(item)
+                    viewModel.switchTab(TerminalTab.ALERTS)
+                  },
+                )
+              }
+
+              TerminalTab.ALERTS -> {
+                AlertsScreen(
+                  uiState = uiState,
+                  onCreateAlert = viewModel::createAlert,
+                  onToggleAlert = viewModel::toggleAlert,
+                  onDeleteAlert = viewModel::deleteAlert,
+                )
+              }
+
+              TerminalTab.ORDER_WINDOW -> {
+                OrderWindowScreen(
+                  uiState = uiState,
+                  onRefreshBooks = viewModel::refreshOrderAndTradeBooks,
+                  onEstimateCost = viewModel::estimateLiveOrderCost,
+                  onPlaceLiveOrder = viewModel::placeLiveSmartApiOrder,
+                  onPlacePaperOrder = viewModel::executePaperOrder,
+                  onClearDraft = viewModel::clearPendingOrderDraft,
+                  onModifyOrder = viewModel::modifyLiveOrderPrice,
+                  onCancelOrder = viewModel::cancelLiveOrder,
+                  onCreateGttRule = viewModel::createGttRule,
+                  onOpenCredentials = viewModel::openCredentialsDialog,
+                )
+              }
+
+              TerminalTab.PORTFOLIO -> {
+                PortfolioScreen(
+                  uiState = uiState,
+                  onVerifyConnectivity = viewModel::verifySmartApiConnectivity,
+                  onRefreshJwt = viewModel::refreshJwtSession,
+                  onLogout = viewModel::logoutAngelOne,
+                  onRefreshPortfolio = viewModel::refreshPortfolio,
+                  onConvertPosition = { pos, targetProd ->
+                    val netQty = abs(pos.netqty.toIntOrNull() ?: 0)
+                    if (netQty > 0) {
+                      viewModel.convertLivePosition(
+                        exchange = pos.exchange,
+                        symbolToken = pos.symboltoken,
+                        tradingSymbol = pos.tradingsymbol,
+                        oldProductType = pos.producttype,
+                        newProductType = targetProd,
+                        transactionType = if ((pos.netqty.toIntOrNull() ?: 0) >= 0) "BUY" else "SELL",
+                        quantity = netQty,
+                      )
+                    }
+                  },
+                  onOpenCredentials = viewModel::openCredentialsDialog,
+                )
+              }
+
+              TerminalTab.PAPER_TRADING -> {
+                PaperTradingScreen(
+                  uiState = uiState,
+                  onExecuteOrder = viewModel::executePaperOrder,
+                  onClosePosition = viewModel::closeVirtualPosition,
+                )
+              }
             }
           }
+
+          // Aligned Copyright Footer
+          CopyrightFooter()
         }
       }
     }
@@ -291,12 +559,77 @@ fun DashboardScreen(
 }
 
 @Composable
+private fun CopyrightFooter() {
+  val monoFont = LocalMonoFontFamily.current
+  Surface(
+    modifier = Modifier.fillMaxWidth().testTag("copyright_footer"),
+    shape = RoundedCornerShape(8.dp),
+    color = AimitColors.TerminalSurface,
+    border = BorderStroke(1.dp, AimitColors.TerminalBorder.copy(alpha = 0.6f)),
+  ) {
+    Text(
+      text = "Copyright © Harish Rawat • AIMIT Quant Terminal (7-Agent MTF Engine)",
+      fontFamily = monoFont,
+      fontSize = 10.sp,
+      fontWeight = FontWeight.Medium,
+      color = AimitColors.TextSecondary,
+      textAlign = TextAlign.Center,
+      modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp),
+    )
+  }
+}
+
+@Composable
+private fun TriggeredAlertToastBanner(
+  alert: PriceAlertItem,
+  onDismiss: () -> Unit,
+) {
+  Surface(
+    modifier = Modifier.fillMaxWidth().testTag("triggered_alert_banner"),
+    shape = RoundedCornerShape(10.dp),
+    color = AimitColors.AmberWait.copy(alpha = 0.16f),
+    border = BorderStroke(1.dp, AimitColors.AmberWait.copy(alpha = 0.65f)),
+  ) {
+    Row(
+      modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+      Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+        Icon(
+          imageVector = Icons.Outlined.NotificationsActive,
+          contentDescription = "Triggered Alert",
+          tint = AimitColors.AmberWait,
+          modifier = Modifier.size(16.dp),
+        )
+        Spacer(modifier = Modifier.width(8.dp))
+        Text(
+          text = alert.triggeredMessage,
+          style = MaterialTheme.typography.bodySmall,
+          fontWeight = FontWeight.SemiBold,
+          color = AimitColors.TextPrimary,
+        )
+      }
+      IconButton(onClick = onDismiss, modifier = Modifier.size(28.dp)) {
+        Icon(
+          imageVector = Icons.Outlined.Close,
+          contentDescription = "Dismiss Alert",
+          tint = AimitColors.AmberWait,
+          modifier = Modifier.size(16.dp),
+        )
+      }
+    }
+  }
+}
+
+@Composable
 private fun DashboardHeader(
   uiState: DashboardUiState,
   currentTab: TerminalTab,
   onTabSelected: (TerminalTab) -> Unit,
   onModeClick: () -> Unit,
   onFeedClick: () -> Unit,
+  onBgServiceToggle: () -> Unit,
   onCredentialsClick: () -> Unit,
   onSyncClick: () -> Unit,
 ) {
@@ -336,7 +669,7 @@ private fun DashboardHeader(
               .testTag("local_badge")
         ) {
           Text(
-            text = "LOCAL",
+            text = "PRO",
             fontFamily = monoFont,
             fontSize = 10.sp,
             fontWeight = FontWeight.Bold,
@@ -350,9 +683,52 @@ private fun DashboardHeader(
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalAlignment = Alignment.CenterVertically,
       ) {
+        // Background / Screen-off monitor toggle pill
         Surface(
           modifier =
-            Modifier.size(40.dp)
+            Modifier.height(36.dp)
+              .clip(RoundedCornerShape(10.dp))
+              .clickable(onClick = onBgServiceToggle)
+              .testTag("bg_monitor_toggle_button"),
+          shape = RoundedCornerShape(10.dp),
+          color =
+            if (uiState.isBackgroundServiceEnabled) AimitColors.EmeraldBull.copy(alpha = 0.12f)
+            else AimitColors.TerminalSurface,
+          border =
+            BorderStroke(
+              1.dp,
+              if (uiState.isBackgroundServiceEnabled) AimitColors.EmeraldBull.copy(alpha = 0.5f)
+              else AimitColors.TerminalBorder,
+            ),
+        ) {
+          Row(
+            modifier = Modifier.padding(horizontal = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+          ) {
+            Icon(
+              imageVector = Icons.Outlined.Shield,
+              contentDescription = "Background Screen-Off Monitor",
+              tint =
+                if (uiState.isBackgroundServiceEnabled) AimitColors.EmeraldBull
+                else AimitColors.TextMuted,
+              modifier = Modifier.size(14.dp),
+            )
+            Text(
+              text = if (uiState.isBackgroundServiceEnabled) "BG ON" else "BG OFF",
+              fontFamily = monoFont,
+              fontSize = 9.sp,
+              fontWeight = FontWeight.Bold,
+              color =
+                if (uiState.isBackgroundServiceEnabled) AimitColors.EmeraldBull
+                else AimitColors.TextMuted,
+            )
+          }
+        }
+
+        Surface(
+          modifier =
+            Modifier.size(36.dp)
               .clip(RoundedCornerShape(10.dp))
               .clickable(onClick = onCredentialsClick)
               .testTag("angel_credentials_button"),
@@ -379,7 +755,7 @@ private fun DashboardHeader(
 
         Surface(
           modifier =
-            Modifier.size(40.dp)
+            Modifier.size(36.dp)
               .clip(RoundedCornerShape(10.dp))
               .clickable(enabled = !uiState.isSyncing, onClick = onSyncClick)
               .testTag("sync_market_data_button"),
@@ -407,18 +783,16 @@ private fun DashboardHeader(
       }
     }
 
-    // Tabs & Mode / Feed status strip
-    Row(
-      modifier = Modifier.fillMaxWidth(),
-      horizontalArrangement = Arrangement.spacedBy(8.dp),
-      verticalAlignment = Alignment.CenterVertically,
-    ) {
+    // Aligned Navigation Tabs + Mode / Feed status strip
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
       Row(
         modifier =
-          Modifier.background(AimitColors.TerminalSurface, RoundedCornerShape(10.dp))
+          Modifier.fillMaxWidth()
+            .horizontalScroll(rememberScrollState())
+            .background(AimitColors.TerminalSurface, RoundedCornerShape(10.dp))
             .border(1.dp, AimitColors.TerminalBorder, RoundedCornerShape(10.dp))
             .padding(3.dp),
-        horizontalArrangement = Arrangement.spacedBy(2.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
       ) {
         TerminalTab.entries.forEach { tab ->
           val selected = tab == currentTab
@@ -444,82 +818,88 @@ private fun DashboardHeader(
         }
       }
 
-      Surface(
-        modifier =
-          Modifier.weight(1f)
-            .defaultMinSize(minHeight = 40.dp)
-            .clip(RoundedCornerShape(10.dp))
-            .clickable(onClick = onModeClick)
-            .testTag("mode_status_chip"),
-        shape = RoundedCornerShape(10.dp),
-        color = AimitColors.TerminalSurfaceElevated,
-        border = BorderStroke(1.dp, modeColor.copy(alpha = 0.45f)),
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
       ) {
-        Row(
-          modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-          horizontalArrangement = Arrangement.SpaceBetween,
-          verticalAlignment = Alignment.CenterVertically,
+        Surface(
+          modifier =
+            Modifier.weight(1f)
+              .defaultMinSize(minHeight = 38.dp)
+              .clip(RoundedCornerShape(10.dp))
+              .clickable(onClick = onModeClick)
+              .testTag("mode_status_chip"),
+          shape = RoundedCornerShape(10.dp),
+          color = AimitColors.TerminalSurfaceElevated,
+          border = BorderStroke(1.dp, modeColor.copy(alpha = 0.45f)),
         ) {
-          Text(
-            text = "Mode: ${mode.label}",
-            fontFamily = monoFont,
-            fontSize = 11.sp,
-            fontWeight = FontWeight.SemiBold,
-            color = modeColor,
-          )
-          Icon(
-            imageVector = Icons.Outlined.SwapHoriz,
-            contentDescription = "Switch Trading Mode",
-            tint = modeColor,
-            modifier = Modifier.size(15.dp),
-          )
-        }
-      }
-
-      Surface(
-        modifier =
-          Modifier.weight(1f)
-            .defaultMinSize(minHeight = 40.dp)
-            .clip(RoundedCornerShape(10.dp))
-            .clickable(onClick = onFeedClick)
-            .testTag("feed_status_chip"),
-        shape = RoundedCornerShape(10.dp),
-        color =
-          if (feed == FeedStatus.LIVE) AimitColors.EmeraldBull.copy(alpha = 0.1f)
-          else AimitColors.TerminalSurface,
-        border =
-          BorderStroke(
-            1.dp,
-            if (feed == FeedStatus.LIVE) AimitColors.EmeraldBull.copy(alpha = 0.55f)
-            else AimitColors.TerminalBorder,
-          ),
-      ) {
-        Row(
-          modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-          horizontalArrangement = Arrangement.SpaceBetween,
-          verticalAlignment = Alignment.CenterVertically,
-        ) {
-          Row(verticalAlignment = Alignment.CenterVertically) {
-            Box(modifier = Modifier.size(7.dp).background(color = feedColor, shape = CircleShape))
-            Spacer(modifier = Modifier.width(6.dp))
+          Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
             Text(
-              text =
-                if (uiState.isWebSocketConnecting) "Feed: Connecting"
-                else "Feed: ${feed.label}",
+              text = "Mode: ${mode.label}",
               fontFamily = monoFont,
               fontSize = 11.sp,
-              fontWeight = FontWeight.Medium,
-              color =
-                if (feed == FeedStatus.LIVE) AimitColors.EmeraldBull
-                else AimitColors.TextSecondary,
+              fontWeight = FontWeight.SemiBold,
+              color = modeColor,
+            )
+            Icon(
+              imageVector = Icons.Outlined.SwapHoriz,
+              contentDescription = "Switch Trading Mode",
+              tint = modeColor,
+              modifier = Modifier.size(15.dp),
             )
           }
-          if (uiState.isWebSocketConnecting) {
-            CircularProgressIndicator(
-              modifier = Modifier.size(12.dp),
-              color = AimitColors.CyanAccent,
-              strokeWidth = 1.5.dp,
-            )
+        }
+
+        Surface(
+          modifier =
+            Modifier.weight(1f)
+              .defaultMinSize(minHeight = 38.dp)
+              .clip(RoundedCornerShape(10.dp))
+              .clickable(onClick = onFeedClick)
+              .testTag("feed_status_chip"),
+          shape = RoundedCornerShape(10.dp),
+          color =
+            if (feed == FeedStatus.LIVE) AimitColors.EmeraldBull.copy(alpha = 0.1f)
+            else AimitColors.TerminalSurface,
+          border =
+            BorderStroke(
+              1.dp,
+              if (feed == FeedStatus.LIVE) AimitColors.EmeraldBull.copy(alpha = 0.55f)
+              else AimitColors.TerminalBorder,
+            ),
+        ) {
+          Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+              Box(modifier = Modifier.size(7.dp).background(color = feedColor, shape = CircleShape))
+              Spacer(modifier = Modifier.width(6.dp))
+              Text(
+                text =
+                  if (uiState.isWebSocketConnecting) "Feed: Connecting"
+                  else "Feed: ${feed.label}",
+                fontFamily = monoFont,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Medium,
+                color =
+                  if (feed == FeedStatus.LIVE) AimitColors.EmeraldBull
+                  else AimitColors.TextSecondary,
+              )
+            }
+            if (uiState.isWebSocketConnecting) {
+              CircularProgressIndicator(
+                modifier = Modifier.size(12.dp),
+                color = AimitColors.CyanAccent,
+                strokeWidth = 1.5.dp,
+              )
+            }
           }
         }
       }
@@ -672,13 +1052,13 @@ private fun AngelOneCredentialsDialog(
         ) {
           Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(
-              text = "📌 Angel One Link Kaise Karein:",
+              text = "Angel One Link Guide:",
               style = MaterialTheme.typography.labelMedium,
               color = AimitColors.CyanAccent,
               fontWeight = FontWeight.Bold,
             )
             Text(
-              text = "1. SmartAPI Key: smartapi.angelone.in par 'Create an App' karke API Key copy karein.\n2. Client ID: Aapka Angel One User ID (e.g. A123456).\n3. MPIN: 4-digit Trading PIN / Password.\n4. TOTP: smartapi.angelone.in/enable-totp par QR scan karte waqt jo Secret Key milti hai wo daalein (auto-refresh hoga) ya live 6-digit Authenticator code daalein.",
+              text = "1. SmartAPI Key: smartapi.angelone.in par 'Create an App' karke API Key copy karein.\n2. Client ID: Aapka Angel One User ID (e.g. A123456).\n3. MPIN: 4-digit Trading PIN / Password.\n4. TOTP: Secret Key daalein (auto-refresh hoga) ya 6-digit Authenticator code daalein.",
               style = MaterialTheme.typography.bodySmall,
               color = AimitColors.TextSecondary,
               fontSize = 11.sp,
@@ -747,7 +1127,7 @@ private fun AngelOneCredentialsDialog(
             colors = CheckboxDefaults.colors(checkedColor = AimitColors.CyanAccent),
           )
           Text(
-            text = "Full Instrument Master download karein (OpenAPI Scrip Master)",
+            text = "Full Instrument Master download karein (NSE 500 + MCX)",
             style = MaterialTheme.typography.bodySmall,
             color = AimitColors.TextSecondary,
           )
@@ -810,7 +1190,7 @@ private fun InstrumentPickerDialog(
     containerColor = AimitColors.TerminalSurfaceElevated,
     title = {
       Text(
-        text = "Instruments ($totalInstrumentsInDb)",
+        text = "Instruments & Watchlist (${results.size})",
         style = MaterialTheme.typography.titleMedium,
         color = AimitColors.TextPrimary,
       )
@@ -820,7 +1200,7 @@ private fun InstrumentPickerDialog(
         OutlinedTextField(
           value = query,
           onValueChange = onQueryChange,
-          placeholder = { Text("Search NIFTY, BANKNIFTY, SBIN...") },
+          placeholder = { Text("Search NIFTY, GOLD, CRUDEOIL, RELIANCE...") },
           leadingIcon = {
             Icon(
               imageVector = Icons.Outlined.Search,
@@ -848,7 +1228,7 @@ private fun InstrumentPickerDialog(
             Text(
               text =
                 if (totalInstrumentsInDb == 0L)
-                  "Instrument Master not downloaded yet. Sync with Angel One to populate SQLDelight."
+                  "No matching symbols in Watchlist. Sync Angel One to load full Instrument Master."
                 else "No matching instruments in SQLDelight.",
               style = MaterialTheme.typography.bodySmall,
               color = AimitColors.TextSecondary,
@@ -861,7 +1241,7 @@ private fun InstrumentPickerDialog(
           }
         } else {
           LazyColumn(modifier = Modifier.fillMaxWidth().heightIn(max = 280.dp)) {
-            items(results, key = { it.token }) { item ->
+            items(results, key = { "${it.exchangeSegment}_${it.token}" }) { item ->
               Row(
                 modifier =
                   Modifier.fillMaxWidth()
@@ -995,7 +1375,7 @@ private fun ModuleStatusDialog(
   val descriptionText =
     when (module) {
       TerminalModule.TRADE_JOURNAL ->
-        "Local virtual_orders and virtual_positions tables are initialized in SQLDelight. Switch to the 'Paper Trade' tab to view live order executions and open positions."
+        "Local virtual_orders and virtual_positions tables are initialized in SQLDelight. Switch to the 'Paper' or 'Orders' tab to view executions."
       else ->
         "Live SQLDelight agent_results & research_signals telemetry powered by Angel One SmartAPI real candles and WebSocket ticks."
     }
@@ -1015,9 +1395,11 @@ private fun ModuleStatusDialog(
       TerminalModule.LIQUIDITY -> {
         val items =
           uiState.smcZones.filter {
-            it.zoneType == SmcZoneType.BSL || it.zoneType == SmcZoneType.SSL
+            it.zoneType == SmcZoneType.BSL ||
+              it.zoneType == SmcZoneType.SSL ||
+              it.zoneType == SmcZoneType.TRAP_HUNT
           }
-        if (items.isEmpty()) "LiquidityAgent: 0 BSL/SSL pools detected on ${uiState.settings.selectedSymbol} (${uiState.settings.timeframe})."
+        if (items.isEmpty()) "LiquidityAgent: 0 BSL/SSL/Trap pools detected on ${uiState.settings.selectedSymbol} (${uiState.settings.timeframe})."
         else items.take(4).joinToString("\n") { "• [${it.zoneType.label}] ${it.summary}" }
       }
       TerminalModule.FVG -> {
@@ -1026,7 +1408,8 @@ private fun ModuleStatusDialog(
             it.zoneType == SmcZoneType.BULLISH_FVG ||
               it.zoneType == SmcZoneType.BEARISH_FVG ||
               it.zoneType == SmcZoneType.BULLISH_OB ||
-              it.zoneType == SmcZoneType.BEARISH_OB
+              it.zoneType == SmcZoneType.BEARISH_OB ||
+              it.zoneType == SmcZoneType.PIVOT_MA
           }
         if (items.isEmpty()) "FvgAgent & OrderBlockAgent: 0 active FVG/OB zones on ${uiState.settings.selectedSymbol} (${uiState.settings.timeframe})."
         else items.take(4).joinToString("\n") { "• [${it.zoneType.label}] ${it.summary}" }
@@ -1036,7 +1419,7 @@ private fun ModuleStatusDialog(
           uiState.smcZones.filter {
             it.zoneType == SmcZoneType.ORDER_FLOW || it.zoneType == SmcZoneType.VWAP_BIAS
           }
-        if (items.isEmpty()) "OrderFlowAgent & SessionVwapAgent: awaiting candle or Mode-2 quote delta on ${uiState.settings.selectedSymbol}."
+        if (items.isEmpty()) "OrderFlowAgent & SessionVwapAgent: awaiting candle or Mode-3 quote delta on ${uiState.settings.selectedSymbol}."
         else items.take(4).joinToString("\n") { "• [${it.zoneType.label}] ${it.summary}" }
       }
       TerminalModule.AI_RESEARCH -> {
@@ -1045,7 +1428,7 @@ private fun ModuleStatusDialog(
           "Signal: ${uiState.researchResult.headline} • ${uiState.researchResult.summary}"
         } else {
           buildString {
-            appendLine("Signal: ${sig.action.label} (${sig.confidencePct}% conf) • Regime: ${sig.regime.label}")
+            appendLine("Signal: ${sig.action.label} (${sig.confidencePct}% conf) • ${sig.mtfStatus.label}")
             appendLine("Bull Score: ${sig.bullishScore} | Bear Score: ${sig.bearishScore}")
             appendLine(sig.conflictSummary)
             append(sig.rationale)
