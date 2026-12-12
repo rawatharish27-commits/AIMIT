@@ -1,0 +1,50 @@
+CREATE TABLE agent_results (
+    result_id TEXT NOT NULL PRIMARY KEY,
+    agent_name TEXT NOT NULL,
+    token TEXT NOT NULL,
+    timeframe TEXT NOT NULL,
+    zone_type TEXT NOT NULL,
+    direction TEXT NOT NULL,
+    price_level REAL NOT NULL,
+    zone_high REAL NOT NULL,
+    zone_low REAL NOT NULL,
+    confidence REAL NOT NULL,
+    status TEXT NOT NULL DEFAULT 'ACTIVE',
+    candle_timestamp_ms INTEGER NOT NULL,
+    summary TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+
+CREATE INDEX idx_agent_results_lookup ON agent_results(token, timeframe, candle_timestamp_ms DESC);
+
+upsertAgentResult:
+INSERT OR REPLACE INTO agent_results (
+    result_id,
+    agent_name,
+    token,
+    timeframe,
+    zone_type,
+    direction,
+    price_level,
+    zone_high,
+    zone_low,
+    confidence,
+    status,
+    candle_timestamp_ms,
+    summary,
+    created_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+
+getResultsForToken:
+SELECT * FROM agent_results
+WHERE token = ? AND timeframe = ?
+ORDER BY candle_timestamp_ms DESC, created_at DESC
+LIMIT 60;
+
+clearResultsForToken:
+DELETE FROM agent_results
+WHERE token = ? AND timeframe = ?;
+
+countResultsForToken:
+SELECT COUNT(*) FROM agent_results
+WHERE token = ? AND timeframe = ?;

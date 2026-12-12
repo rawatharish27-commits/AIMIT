@@ -1,0 +1,40 @@
+CREATE TABLE historical_candles (
+    id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    token TEXT NOT NULL,
+    exch_seg TEXT NOT NULL,
+    timeframe TEXT NOT NULL,
+    timestamp_ms INTEGER NOT NULL,
+    open REAL NOT NULL,
+    high REAL NOT NULL,
+    low REAL NOT NULL,
+    close REAL NOT NULL,
+    volume INTEGER NOT NULL DEFAULT 0,
+    UNIQUE(token, timeframe, timestamp_ms)
+);
+
+CREATE INDEX idx_candles_lookup ON historical_candles(token, timeframe, timestamp_ms);
+
+upsertCandle:
+INSERT OR REPLACE INTO historical_candles (
+    token, exch_seg, timeframe, timestamp_ms, open, high, low, close, volume
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
+
+getCandlesForToken:
+SELECT * FROM historical_candles
+WHERE token = ? AND timeframe = ?
+ORDER BY timestamp_ms ASC
+LIMIT ?;
+
+getLatestCandle:
+SELECT * FROM historical_candles
+WHERE token = ? AND timeframe = ?
+ORDER BY timestamp_ms DESC
+LIMIT 1;
+
+countCandlesForToken:
+SELECT COUNT(*) FROM historical_candles
+WHERE token = ? AND timeframe = ?;
+
+deleteCandlesForToken:
+DELETE FROM historical_candles
+WHERE token = ? AND timeframe = ?;

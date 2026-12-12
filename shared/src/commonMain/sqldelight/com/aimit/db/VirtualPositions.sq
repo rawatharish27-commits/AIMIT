@@ -1,0 +1,42 @@
+CREATE TABLE virtual_positions (
+    position_id TEXT NOT NULL PRIMARY KEY,
+    token TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    exch_seg TEXT NOT NULL,
+    side TEXT NOT NULL,
+    quantity INTEGER NOT NULL,
+    average_entry_price REAL NOT NULL,
+    last_traded_price REAL NOT NULL,
+    realized_pnl REAL NOT NULL DEFAULT 0.0,
+    unrealized_pnl REAL NOT NULL DEFAULT 0.0,
+    stop_loss REAL,
+    target_price REAL,
+    status TEXT NOT NULL DEFAULT 'OPEN',
+    opened_at INTEGER NOT NULL,
+    closed_at INTEGER
+);
+
+CREATE INDEX idx_virtual_positions_status ON virtual_positions(status);
+
+upsertPosition:
+INSERT OR REPLACE INTO virtual_positions (
+    position_id, token, symbol, exch_seg, side, quantity,
+    average_entry_price, last_traded_price, realized_pnl, unrealized_pnl,
+    stop_loss, target_price, status, opened_at, closed_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+
+getOpenPositions:
+SELECT * FROM virtual_positions WHERE status = 'OPEN' ORDER BY opened_at DESC;
+
+getAllPositions:
+SELECT * FROM virtual_positions ORDER BY opened_at DESC;
+
+updatePositionLtpAndPnl:
+UPDATE virtual_positions
+SET last_traded_price = ?, unrealized_pnl = ?
+WHERE position_id = ? AND status = 'OPEN';
+
+closePosition:
+UPDATE virtual_positions
+SET status = 'CLOSED', realized_pnl = ?, unrealized_pnl = 0.0, closed_at = ?
+WHERE position_id = ?;

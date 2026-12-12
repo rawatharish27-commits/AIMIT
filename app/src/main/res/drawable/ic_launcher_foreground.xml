@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Left candlestick bar (bearish/neutral slate-cyan) -->
+    <path
+        android:fillColor="#00D4FF"
+        android:pathData="M31,42 L35,42 L35,48 L38,48 L38,66 L35,66 L35,74 L31,74 L31,66 L28,66 L28,48 L31,48 Z" />
+    <!-- Middle candlestick bar (strong bullish emerald) -->
+    <path
+        android:fillColor="#00E676"
+        android:pathData="M52,32 L56,32 L56,40 L59,40 L59,64 L56,64 L56,72 L52,72 L52,64 L49,64 L49,40 L52,40 Z" />
+    <!-- Right candlestick bar (breakout cyan) -->
+    <path
+        android:fillColor="#00D4FF"
+        android:pathData="M73,26 L77,26 L77,33 L80,33 L80,56 L77,56 L77,64 L73,64 L73,56 L70,56 L70,33 L73,33 Z" />
+    <!-- Structural breakout pulse underline -->
+    <path
+        android:fillColor="#00E676"
+        android:pathData="M26,76 L45,62 L58,69 L82,42 L82,50 L59,75 L46,68 L29,81 Z" />
+</vector>

@@ -1,0 +1,35 @@
+CREATE TABLE virtual_orders (
+    order_id TEXT NOT NULL PRIMARY KEY,
+    token TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    exch_seg TEXT NOT NULL,
+    side TEXT NOT NULL,
+    order_type TEXT NOT NULL DEFAULT 'MARKET',
+    quantity INTEGER NOT NULL,
+    requested_price REAL NOT NULL,
+    filled_price REAL NOT NULL DEFAULT 0.0,
+    slippage REAL NOT NULL DEFAULT 0.0,
+    brokerage REAL NOT NULL DEFAULT 0.0,
+    status TEXT NOT NULL,
+    signal_source TEXT NOT NULL DEFAULT 'MANUAL',
+    created_at INTEGER NOT NULL,
+    filled_at INTEGER
+);
+
+CREATE INDEX idx_virtual_orders_created ON virtual_orders(created_at DESC);
+
+insertOrder:
+INSERT OR REPLACE INTO virtual_orders (
+    order_id, token, symbol, exch_seg, side, order_type, quantity,
+    requested_price, filled_price, slippage, brokerage, status,
+    signal_source, created_at, filled_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+
+getAllOrders:
+SELECT * FROM virtual_orders ORDER BY created_at DESC;
+
+getOrdersByStatus:
+SELECT * FROM virtual_orders WHERE status = ? ORDER BY created_at DESC;
+
+countOrders:
+SELECT COUNT(*) FROM virtual_orders;

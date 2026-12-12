@@ -1,0 +1,34 @@
+CREATE TABLE instruments (
+    token TEXT NOT NULL PRIMARY KEY,
+    symbol TEXT NOT NULL,
+    name TEXT NOT NULL,
+    expiry TEXT NOT NULL DEFAULT '',
+    strike REAL NOT NULL DEFAULT -1.0,
+    lot_size INTEGER NOT NULL DEFAULT 1,
+    instrument_type TEXT NOT NULL DEFAULT '',
+    exch_seg TEXT NOT NULL,
+    tick_size REAL NOT NULL DEFAULT 0.05
+);
+
+CREATE INDEX idx_instruments_symbol ON instruments(symbol);
+CREATE INDEX idx_instruments_exch_seg ON instruments(exch_seg);
+
+upsertInstrument:
+INSERT OR REPLACE INTO instruments (
+    token, symbol, name, expiry, strike, lot_size, instrument_type, exch_seg, tick_size
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
+
+getInstrumentByToken:
+SELECT * FROM instruments WHERE token = ?;
+
+searchInstruments:
+SELECT * FROM instruments
+WHERE symbol LIKE '%' || ? || '%' OR name LIKE '%' || ? || '%'
+ORDER BY symbol ASC
+LIMIT 100;
+
+countInstruments:
+SELECT COUNT(*) FROM instruments;
+
+clearInstruments:
+DELETE FROM instruments;

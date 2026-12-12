@@ -1,0 +1,58 @@
+CREATE TABLE research_signals (
+    signal_id TEXT NOT NULL PRIMARY KEY,
+    token TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    timeframe TEXT NOT NULL,
+    action TEXT NOT NULL,
+    confidence_pct INTEGER NOT NULL,
+    bullish_score REAL NOT NULL,
+    bearish_score REAL NOT NULL,
+    regime TEXT NOT NULL,
+    entry_price REAL NOT NULL,
+    stop_loss REAL,
+    target_price REAL,
+    active_agents_count INTEGER NOT NULL,
+    conflict_summary TEXT NOT NULL,
+    rationale TEXT NOT NULL,
+    candle_timestamp_ms INTEGER NOT NULL,
+    created_at INTEGER NOT NULL
+);
+
+CREATE INDEX idx_research_signals_lookup ON research_signals(token, timeframe, created_at DESC);
+
+insertResearchSignal:
+INSERT OR REPLACE INTO research_signals (
+    signal_id,
+    token,
+    symbol,
+    timeframe,
+    action,
+    confidence_pct,
+    bullish_score,
+    bearish_score,
+    regime,
+    entry_price,
+    stop_loss,
+    target_price,
+    active_agents_count,
+    conflict_summary,
+    rationale,
+    candle_timestamp_ms,
+    created_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+
+getLatestSignalForToken:
+SELECT * FROM research_signals
+WHERE token = ? AND timeframe = ?
+ORDER BY candle_timestamp_ms DESC, created_at DESC
+LIMIT 1;
+
+getSignalHistoryForToken:
+SELECT * FROM research_signals
+WHERE token = ? AND timeframe = ?
+ORDER BY candle_timestamp_ms DESC, created_at DESC
+LIMIT 20;
+
+countSignalsForToken:
+SELECT COUNT(*) FROM research_signals
+WHERE token = ? AND timeframe = ?;

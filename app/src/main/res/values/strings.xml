@@ -1,0 +1,21 @@
+<resources>
+    <string name="app_name">AIMIT</string>
+    <string name="badge_local">LOCAL</string>
+    <string name="mode_label">Mode</string>
+    <string name="feed_label">Feed</string>
+    <string name="mode_paper">Paper</string>
+    <string name="mode_live">Live</string>
+    <string name="feed_offline">Offline</string>
+    <string name="feed_live">Live</string>
+    <string name="chart_header_symbol">NIFTY 50 • 5M</string>
+    <string name="chart_placeholder_badge">CHART SHELL • PHASE 1</string>
+    <string name="module_market_structure">Market Structure</string>
+    <string name="module_liquidity">Liquidity</string>
+    <string name="module_fvg">FVG</string>
+    <string name="module_order_flow">Order Flow</string>
+    <string name="module_ai_research">AI Research</string>
+    <string name="module_trade_journal">Trade Journal</string>
+    <string name="research_result_title">Research Result</string>
+    <string name="research_signal_wait">WAIT</string>
+    <string name="research_signal_wait_desc">Awaiting live Angel One market feed and multi-agent confluence before signal generation.</string>
+</resources>

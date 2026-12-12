@@ -1,0 +1,6 @@
+{
+  "name": "AIMIT",
+  "description": "AIMIT 1.0 - Local-first AI Trading Terminal for Android and Desktop with SQLDelight persistence and Angel One SmartAPI integration.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

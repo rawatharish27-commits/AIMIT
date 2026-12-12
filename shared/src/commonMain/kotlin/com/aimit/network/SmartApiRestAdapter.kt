@@ -1,0 +1,198 @@
+package com.aimit.network
+
+import com.aimit.domain.model.CandlePoint
+import io.ktor.client.HttpClient
+import io.ktor.client.call.body
+import io.ktor.client.request.get
+import io.ktor.client.request.header
+import io.ktor.client.request.post
+import io.ktor.client.request.setBody
+import io.ktor.client.statement.bodyAsText
+import io.ktor.http.ContentType
+import io.ktor.http.HttpHeaders
+import io.ktor.http.contentType
+import io.ktor.http.isSuccess
+import kotlinx.coroutines.CancellationException
+import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.longOrNull
+
+class SmartApiException(
+  message: String,
+  val errorCode: String = "",
+) : Exception(message)
+
+class SmartApiRestAdapter(
+  private val httpClient: HttpClient = createSmartApiHttpClient(),
+) {
+  companion object {
+    const val BASE_URL = "https://apiconnect.angelone.in"
+    const val LOGIN_PATH = "/rest/auth/angelbroking/user/v1/loginByPassword"
+    const val HISTORICAL_CANDLE_PATH = "/rest/secure/angelbroking/historical/v1/getCandleData"
+    const val SCRIP_MASTER_URL =
+      "https://margincalculator.angelbroking.com/OpenAPI_File/files/OpenAPIScripMaster.json"
+
+    fun mapTimeframeToSmartApiInterval(timeframe: String): String =
+      when (timeframe.lowercase()) {
+        "1m" -> "ONE_MINUTE"
+        "3m" -> "THREE_MINUTE"
+        "5m" -> "FIVE_MINUTE"
+        "10m" -> "TEN_MINUTE"
+        "15m" -> "FIFTEEN_MINUTE"
+        "30m" -> "THIRTY_MINUTE"
+        "1h" -> "ONE_HOUR"
+        "1d" -> "ONE_DAY"
+        else -> "FIVE_MINUTE"
+      }
+  }
+
+  suspend fun login(
+    apiKey: String,
+    clientCode: String,
+    pin: String,
+    totp: String,
+  ): Result<SmartApiSessionData> {
+    return runCatchingApi {
+      require(apiKey.isNotBlank()) { "Angel One API Key is required." }
+      require(clientCode.isNotBlank()) { "Angel One Client Code is required." }
+      require(pin.isNotBlank()) { "Angel One Trading PIN is required." }
+      require(totp.length == 6 && totp.all { it.isDigit() }) {
+        "Valid 6-digit TOTP is required."
+      }
+
+      val httpResponse =
+        httpClient.post("$BASE_URL$LOGIN_PATH") {
+          contentType(ContentType.Application.Json)
+          header(HttpHeaders.Accept, ContentType.Application.Json.toString())
+          header("X-UserType", "USER")
+          header("X-SourceID", "WEB")
+          header("X-ClientLocalIP", "127.0.0.1")
+          header("X-ClientPublicIP", "127.0.0.1")
+          header("X-MACAddress", "00:00:00:00:00:00")
+          header("X-PrivateKey", apiKey.trim())
+          setBody(
+            SmartApiLoginRequest(
+              clientcode = clientCode.trim(),
+              password = pin.trim(),
+              totp = totp.trim(),
+            )
+          )
+        }
+
+      if (!httpResponse.status.isSuccess()) {
+        val rawBody = httpResponse.bodyAsText()
+        throw SmartApiException(
+          message = "Login HTTP ${httpResponse.status.value}: ${rawBody.take(180)}"
+        )
+      }
+
+      val response = httpResponse.body<SmartApiLoginResponse>()
+      val session = response.data
+      if (!response.status || session == null || session.jwtToken.isBlank()) {
+        throw SmartApiException(
+          message = response.message.ifBlank { "Angel One login failed." },
+          errorCode = response.errorcode,
+        )
+      }
+      session
+    }
+  }
+
+  suspend fun fetchInstrumentMaster(): Result<List<SmartApiInstrumentDto>> {
+    return runCatchingApi {
+      val httpResponse =
+        httpClient.get(SCRIP_MASTER_URL) {
+          header(HttpHeaders.Accept, ContentType.Application.Json.toString())
+        }
+      if (!httpResponse.status.isSuccess()) {
+        throw SmartApiException(
+          message = "Instrument Master HTTP ${httpResponse.status.value}"
+        )
+      }
+      val payload = httpResponse.bodyAsText()
+      SmartApiJson.decodeFromString<List<SmartApiInstrumentDto>>(payload)
+    }
+  }
+
+  suspend fun fetchHistoricalCandles(
+    apiKey: String,
+    jwtToken: String,
+    exchange: String,
+    symbolToken: String,
+    interval: String = "FIVE_MINUTE",
+    fromDate: String,
+    toDate: String,
+  ): Result<List<CandlePoint>> {
+    return runCatchingApi {
+      require(jwtToken.isNotBlank()) { "JWT session token missing. Please authenticate first." }
+      require(symbolToken.isNotBlank()) { "Symbol token is required." }
+
+      val bearer = if (jwtToken.startsWith("Bearer ", ignoreCase = true)) jwtToken else "Bearer $jwtToken"
+      val httpResponse =
+        httpClient.post("$BASE_URL$HISTORICAL_CANDLE_PATH") {
+          contentType(ContentType.Application.Json)
+          header(HttpHeaders.Accept, ContentType.Application.Json.toString())
+          header(HttpHeaders.Authorization, bearer)
+          header("X-UserType", "USER")
+          header("X-SourceID", "WEB")
+          header("X-ClientLocalIP", "127.0.0.1")
+          header("X-ClientPublicIP", "127.0.0.1")
+          header("X-MACAddress", "00:00:00:00:00:00")
+          header("X-PrivateKey", apiKey.trim())
+          setBody(
+            SmartApiHistoricalRequest(
+              exchange = exchange.trim(),
+              symboltoken = symbolToken.trim(),
+              interval = interval,
+              fromdate = fromDate,
+              todate = toDate,
+            )
+          )
+        }
+
+      if (!httpResponse.status.isSuccess()) {
+        val rawBody = httpResponse.bodyAsText()
+        throw SmartApiException(
+          message = "Historical Data HTTP ${httpResponse.status.value}: ${rawBody.take(180)}"
+        )
+      }
+
+      val response = httpResponse.body<SmartApiHistoricalResponse>()
+      if (!response.status) {
+        throw SmartApiException(
+          message = response.message.ifBlank { "Failed to fetch historical candles." },
+          errorCode = response.errorcode,
+        )
+      }
+
+      response.data
+        .mapNotNull { row ->
+          if (row.size < 6) return@mapNotNull null
+          val timestampIso = row[0].content
+          val open = row[1].doubleOrNull ?: return@mapNotNull null
+          val high = row[2].doubleOrNull ?: return@mapNotNull null
+          val low = row[3].doubleOrNull ?: return@mapNotNull null
+          val close = row[4].doubleOrNull ?: return@mapNotNull null
+          val volume = row[5].longOrNull ?: row[5].doubleOrNull?.toLong() ?: 0L
+          CandlePoint(
+            timestampMs = IstDateTimeUtil.parseSmartApiTimestampToEpochMillis(timestampIso),
+            open = open,
+            high = high,
+            low = low,
+            close = close,
+            volume = volume,
+          )
+        }
+        .sortedBy { it.timestampMs }
+    }
+  }
+
+  private inline fun <T> runCatchingApi(block: () -> T): Result<T> {
+    return try {
+      Result.success(block())
+    } catch (c: CancellationException) {
+      throw c
+    } catch (t: Throwable) {
+      Result.failure(t)
+    }
+  }
+}
