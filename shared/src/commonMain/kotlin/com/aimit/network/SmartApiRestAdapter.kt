@@ -7,7 +7,9 @@ import io.ktor.client.request.get
 import io.ktor.client.request.header
 import io.ktor.client.request.post
 import io.ktor.client.request.setBody
+import io.ktor.client.statement.bodyAsChannel
 import io.ktor.client.statement.bodyAsText
+import io.ktor.utils.io.ByteReadChannel
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.contentType
@@ -111,7 +113,10 @@ class SmartApiRestAdapter(
     }
   }
 
-  suspend fun fetchInstrumentMaster(): Result<List<SmartApiInstrumentDto>> {
+  @OptIn(io.ktor.utils.io.InternalAPI::class)
+  suspend fun fetchInstrumentMaster(
+    maxLimit: Int = 3000,
+  ): Result<List<SmartApiInstrumentDto>> {
     return runCatchingApi {
       val httpResponse =
         httpClient.get(SCRIP_MASTER_URL) {
@@ -122,8 +127,49 @@ class SmartApiRestAdapter(
           message = "Instrument Master HTTP ${httpResponse.status.value}"
         )
       }
-      val payload = httpResponse.bodyAsText()
-      SmartApiJson.decodeFromString<List<SmartApiInstrumentDto>>(payload)
+
+      val channel: ByteReadChannel = httpResponse.bodyAsChannel()
+      val results = ArrayList<SmartApiInstrumentDto>(minOf(maxLimit, 500))
+      val buffer = ByteArray(32 * 1024)
+      val sb = StringBuilder()
+      var inObject = false
+
+      while (!channel.isClosedForRead && results.size < maxLimit) {
+        val hasData = channel.awaitContent(1)
+        if (!hasData) break
+        val readBytes = channel.readBuffer.readAtMostTo(buffer, 0, buffer.size)
+        if (readBytes <= 0) break
+        val textChunk = buffer.decodeToString(0, readBytes)
+
+        for (ch in textChunk) {
+          if (ch == '{') {
+            inObject = true
+            sb.clear()
+            sb.append(ch)
+          } else if (ch == '}' && inObject) {
+            sb.append(ch)
+            inObject = false
+            val objStr = sb.toString()
+            sb.clear()
+            try {
+              val dto = SmartApiJson.decodeFromString<SmartApiInstrumentDto>(objStr)
+              val seg = dto.exch_seg.trim().uppercase()
+              // Keep active NSE/BSE and liquid index futures
+              if (seg == "NSE" || seg == "BSE" || (seg == "NFO" && (dto.name.startsWith("NIFTY") || dto.name.startsWith("BANKNIFTY")))) {
+                if (dto.token.isNotBlank() && dto.symbol.isNotBlank()) {
+                  results.add(dto)
+                  if (results.size >= maxLimit) break
+                }
+              }
+            } catch (_: Throwable) {
+              // Ignore single item malformed error
+            }
+          } else if (inObject) {
+            sb.append(ch)
+          }
+        }
+      }
+      results
     }
   }
 
