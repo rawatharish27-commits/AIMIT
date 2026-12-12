@@ -316,16 +316,43 @@ class DashboardViewModel(
   ) {
     scope.launch {
       repository.saveCredentials(
-        apiKey = apiKey,
-        clientCode = clientCode,
-        pin = pin,
-        totpSecret = totpSecret,
+        apiKey = apiKey.trim(),
+        clientCode = clientCode.trim().uppercase(),
+        pin = pin.trim(),
+        totpSecret = totpSecret.trim().replace(" ", "").uppercase(),
       )
-      _uiState.update { it.copy(showCredentialsDialog = false) }
-      launchSync(
-        manualTotpOverride = manualTotpOverride,
-        forceRefreshInstruments = forceRefreshInstruments,
-      )
+      _uiState.update {
+        it.copy(
+          isSyncing = true,
+          syncProgressMessage = "Connecting to Angel One SmartAPI...",
+          errorMessage = null,
+        )
+      }
+      val result =
+        repository.syncWithAngelOne(
+          manualTotpOverride = manualTotpOverride,
+          forceRefreshInstruments = forceRefreshInstruments,
+          onProgress = { msg -> _uiState.update { it.copy(syncProgressMessage = msg) } },
+        )
+      if (result.isSuccess) {
+        _uiState.update {
+          it.copy(
+            showCredentialsDialog = false,
+            isSyncing = false,
+            syncProgressMessage = null,
+            errorMessage = null,
+          )
+        }
+        connectLiveFeed()
+      } else {
+        _uiState.update {
+          it.copy(
+            isSyncing = false,
+            syncProgressMessage = null,
+            errorMessage = result.exceptionOrNull()?.message ?: "Angel One connection failed.",
+          )
+        }
+      }
     }
   }
 

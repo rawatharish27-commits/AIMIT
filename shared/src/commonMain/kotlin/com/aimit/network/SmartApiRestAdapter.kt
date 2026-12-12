@@ -65,13 +65,13 @@ class SmartApiRestAdapter(
           header(HttpHeaders.Accept, ContentType.Application.Json.toString())
           header("X-UserType", "USER")
           header("X-SourceID", "WEB")
-          header("X-ClientLocalIP", "127.0.0.1")
-          header("X-ClientPublicIP", "127.0.0.1")
-          header("X-MACAddress", "00:00:00:00:00:00")
+          header("X-ClientLocalIP", "192.168.1.1")
+          header("X-ClientPublicIP", "106.193.147.98")
+          header("X-MACAddress", "fe80::216e:6507:4b9c:904")
           header("X-PrivateKey", apiKey.trim())
           setBody(
             SmartApiLoginRequest(
-              clientcode = clientCode.trim(),
+              clientcode = clientCode.trim().uppercase(),
               password = pin.trim(),
               totp = totp.trim(),
             )
@@ -81,15 +81,29 @@ class SmartApiRestAdapter(
       if (!httpResponse.status.isSuccess()) {
         val rawBody = httpResponse.bodyAsText()
         throw SmartApiException(
-          message = "Login HTTP ${httpResponse.status.value}: ${rawBody.take(180)}"
+          message = "Angel One Login HTTP ${httpResponse.status.value}: ${rawBody.take(180)}"
         )
       }
 
       val response = httpResponse.body<SmartApiLoginResponse>()
       val session = response.data
       if (!response.status || session == null || session.jwtToken.isBlank()) {
+        val code = response.errorcode.uppercase()
+        val friendlyMsg =
+          when {
+            code == "AB1009" || response.message.contains("totp", ignoreCase = true) ->
+              "Invalid TOTP (AB1009). Enter correct Base32 TOTP secret or enter the fresh 6-digit Authenticator code."
+            code == "AB1000" || code == "AB1004" || response.message.contains("password", ignoreCase = true) ->
+              "Invalid Client Code or MPIN (AB1000). Please check your Angel One User ID and MPIN."
+            code == "AB1001" || response.message.contains("apikey", ignoreCase = true) ->
+              "Invalid SmartAPI Key (AB1001). Check the API key from smartapi.angelone.in."
+            code == "AB1008" ->
+              "Account is blocked/dormant. Please activate your Angel One account."
+            response.message.isNotBlank() -> response.message
+            else -> "Angel One login failed (code: ${response.errorcode.ifBlank { "unknown" }})."
+          }
         throw SmartApiException(
-          message = response.message.ifBlank { "Angel One login failed." },
+          message = friendlyMsg,
           errorCode = response.errorcode,
         )
       }
@@ -134,9 +148,9 @@ class SmartApiRestAdapter(
           header(HttpHeaders.Authorization, bearer)
           header("X-UserType", "USER")
           header("X-SourceID", "WEB")
-          header("X-ClientLocalIP", "127.0.0.1")
-          header("X-ClientPublicIP", "127.0.0.1")
-          header("X-MACAddress", "00:00:00:00:00:00")
+          header("X-ClientLocalIP", "192.168.1.1")
+          header("X-ClientPublicIP", "106.193.147.98")
+          header("X-MACAddress", "fe80::216e:6507:4b9c:904")
           header("X-PrivateKey", apiKey.trim())
           setBody(
             SmartApiHistoricalRequest(

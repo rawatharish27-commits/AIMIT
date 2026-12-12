@@ -260,6 +260,9 @@ fun DashboardScreen(
   if (uiState.showCredentialsDialog) {
     AngelOneCredentialsDialog(
       settings = uiState.settings,
+      errorMessage = uiState.errorMessage,
+      isSyncing = uiState.isSyncing,
+      syncProgressMessage = uiState.syncProgressMessage,
       onSaveAndSync = viewModel::saveCredentialsAndSync,
       onDismiss = viewModel::dismissCredentialsDialog,
     )
@@ -561,6 +564,9 @@ private fun ErrorBanner(
 @Composable
 private fun AngelOneCredentialsDialog(
   settings: AppSettingsState,
+  errorMessage: String? = null,
+  isSyncing: Boolean = false,
+  syncProgressMessage: String? = null,
   onSaveAndSync: (
     apiKey: String,
     clientCode: String,
@@ -592,66 +598,145 @@ private fun AngelOneCredentialsDialog(
     onDismissRequest = onDismiss,
     containerColor = AimitColors.TerminalSurfaceElevated,
     title = {
-      Text(
-        text = "Angel One SmartAPI",
-        style = MaterialTheme.typography.titleMedium,
-        color = AimitColors.TextPrimary,
-      )
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        Text(
+          text = "Angel One SmartAPI Setup",
+          style = MaterialTheme.typography.titleMedium,
+          color = AimitColors.TextPrimary,
+        )
+        if (isSyncing) {
+          CircularProgressIndicator(
+            modifier = Modifier.size(18.dp),
+            color = AimitColors.CyanAccent,
+            strokeWidth = 2.dp,
+          )
+        }
+      }
     },
     text = {
       Column(
         modifier = Modifier.verticalScroll(rememberScrollState()),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
       ) {
-        Text(
-          text =
-            "Saved locally in SQLDelight app_settings. Used to authenticate, download OpenAPIScripMaster.json, and fetch real historical candles.",
-          style = MaterialTheme.typography.bodySmall,
-          color = AimitColors.TextSecondary,
-        )
+        if (isSyncing && syncProgressMessage != null) {
+          Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(8.dp),
+            color = AimitColors.CyanAccent.copy(alpha = 0.12f),
+            border = BorderStroke(1.dp, AimitColors.CyanAccent.copy(alpha = 0.4f)),
+          ) {
+            Row(
+              modifier = Modifier.padding(10.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+              CircularProgressIndicator(
+                modifier = Modifier.size(14.dp),
+                color = AimitColors.CyanAccent,
+                strokeWidth = 2.dp,
+              )
+              Text(
+                text = syncProgressMessage,
+                style = MaterialTheme.typography.bodySmall,
+                color = AimitColors.CyanAccent,
+              )
+            }
+          }
+        }
+
+        if (errorMessage != null) {
+          Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(8.dp),
+            color = AimitColors.CrimsonBear.copy(alpha = 0.15f),
+            border = BorderStroke(1.dp, AimitColors.CrimsonBear.copy(alpha = 0.5f)),
+          ) {
+            Text(
+              text = errorMessage,
+              style = MaterialTheme.typography.bodySmall,
+              color = AimitColors.TextPrimary,
+              modifier = Modifier.padding(10.dp),
+            )
+          }
+        }
+
+        Surface(
+          modifier = Modifier.fillMaxWidth(),
+          shape = RoundedCornerShape(8.dp),
+          color = AimitColors.ObsidianVoid,
+          border = BorderStroke(1.dp, AimitColors.TerminalBorder),
+        ) {
+          Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(
+              text = "📌 Angel One Link Kaise Karein:",
+              style = MaterialTheme.typography.labelMedium,
+              color = AimitColors.CyanAccent,
+              fontWeight = FontWeight.Bold,
+            )
+            Text(
+              text = "1. SmartAPI Key: smartapi.angelone.in par 'Create an App' karke API Key copy karein.\n2. Client ID: Aapka Angel One User ID (e.g. A123456).\n3. MPIN: 4-digit Trading PIN / Password.\n4. TOTP: smartapi.angelone.in/enable-totp par QR scan karte waqt jo Secret Key milti hai wo daalein (auto-refresh hoga) ya live 6-digit Authenticator code daalein.",
+              style = MaterialTheme.typography.bodySmall,
+              color = AimitColors.TextSecondary,
+              fontSize = 11.sp,
+              lineHeight = 16.sp,
+            )
+          }
+        }
+
         OutlinedTextField(
           value = apiKey,
-          onValueChange = { apiKey = it },
+          onValueChange = { apiKey = it.trim() },
           label = { Text("SmartAPI Key") },
           singleLine = true,
           colors = textFieldColors,
           modifier = Modifier.fillMaxWidth().testTag("input_api_key"),
         )
+
         OutlinedTextField(
           value = clientCode,
-          onValueChange = { clientCode = it },
-          label = { Text("Client ID / Code") },
+          onValueChange = { clientCode = it.trim().uppercase() },
+          label = { Text("Client ID / Code (e.g. R123456)") },
           singleLine = true,
           colors = textFieldColors,
           modifier = Modifier.fillMaxWidth().testTag("input_client_code"),
         )
+
         OutlinedTextField(
           value = pin,
-          onValueChange = { pin = it },
-          label = { Text("Trading MPIN") },
+          onValueChange = { pin = it.trim() },
+          label = { Text("Trading MPIN / Password") },
           singleLine = true,
           visualTransformation = PasswordVisualTransformation(),
-          keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+          keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
           colors = textFieldColors,
           modifier = Modifier.fillMaxWidth().testTag("input_pin"),
         )
+
         OutlinedTextField(
           value = totpSecret,
-          onValueChange = { totpSecret = it },
-          label = { Text("TOTP Secret Key (Base32)") },
+          onValueChange = { totpSecret = it.trim().replace(" ", "").uppercase() },
+          label = { Text("TOTP Secret Key (Base32 Key)") },
+          placeholder = { Text("e.g. JBSWY3DPEHPK3PXP") },
           singleLine = true,
           colors = textFieldColors,
           modifier = Modifier.fillMaxWidth().testTag("input_totp_secret"),
         )
+
         OutlinedTextField(
           value = manualTotp,
-          onValueChange = { manualTotp = it },
-          label = { Text("Or 6-digit TOTP (Optional)") },
+          onValueChange = { if (it.length <= 6 && it.all { ch -> ch.isDigit() }) manualTotp = it },
+          label = { Text("Ya 6-Digit Live TOTP (Optional)") },
+          placeholder = { Text("e.g. 123456") },
           singleLine = true,
           keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
           colors = textFieldColors,
           modifier = Modifier.fillMaxWidth().testTag("input_manual_totp"),
         )
+
         Row(
           verticalAlignment = Alignment.CenterVertically,
           modifier = Modifier.clickable { forceRefreshInstruments = !forceRefreshInstruments },
@@ -662,7 +747,7 @@ private fun AngelOneCredentialsDialog(
             colors = CheckboxDefaults.colors(checkedColor = AimitColors.CyanAccent),
           )
           Text(
-            text = "Re-download full Instrument Master",
+            text = "Full Instrument Master download karein (OpenAPI Scrip Master)",
             style = MaterialTheme.typography.bodySmall,
             color = AimitColors.TextSecondary,
           )
@@ -673,16 +758,17 @@ private fun AngelOneCredentialsDialog(
       Button(
         onClick = {
           onSaveAndSync(
-            apiKey,
-            clientCode,
-            pin,
-            totpSecret,
-            manualTotp,
+            apiKey.trim(),
+            clientCode.trim().uppercase(),
+            pin.trim(),
+            totpSecret.trim().replace(" ", "").uppercase(),
+            manualTotp.trim(),
             forceRefreshInstruments,
           )
         },
         enabled =
-          apiKey.isNotBlank() &&
+          !isSyncing &&
+            apiKey.isNotBlank() &&
             clientCode.isNotBlank() &&
             pin.isNotBlank() &&
             (totpSecret.isNotBlank() || manualTotp.length == 6),
@@ -693,11 +779,14 @@ private fun AngelOneCredentialsDialog(
           ),
         modifier = Modifier.testTag("save_and_sync_button"),
       ) {
-        Text("Save & Sync", fontWeight = FontWeight.Bold)
+        Text(
+          text = if (isSyncing) "Connecting..." else "Save & Connect API",
+          fontWeight = FontWeight.Bold,
+        )
       }
     },
     dismissButton = {
-      TextButton(onClick = onDismiss) {
+      TextButton(onClick = onDismiss, enabled = !isSyncing) {
         Text("Cancel", color = AimitColors.TextSecondary)
       }
     },

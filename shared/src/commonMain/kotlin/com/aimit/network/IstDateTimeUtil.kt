@@ -19,7 +19,7 @@ object IstDateTimeUtil {
 
   fun defaultHistoricalWindow(
     nowMillis: Long = currentTimeMillis(),
-    daysBack: Int = 5,
+    daysBack: Int = 10,
   ): Pair<String, String> {
     val fromMillis = nowMillis - daysBack.toLong() * MILLIS_PER_DAY
     val fromParts = epochMillisToIstParts(fromMillis)

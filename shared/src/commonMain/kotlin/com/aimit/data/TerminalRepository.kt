@@ -64,6 +64,110 @@ class TerminalRepository(
       database.appSettingsQueries.insertDefaultSettingsIfEmpty(currentTimeMillis())
     }
 
+  private fun seedFallbackBenchmarkInstruments() {
+    database.transaction {
+      database.instrumentsQueries.upsertInstrument(
+        token = "99926000",
+        symbol = "NIFTY",
+        name = "NIFTY 50",
+        expiry = "",
+        strike = -1.0,
+        lot_size = 25L,
+        instrument_type = "INDEX",
+        exch_seg = "NSE",
+        tick_size = 0.05,
+      )
+      database.instrumentsQueries.upsertInstrument(
+        token = "99926009",
+        symbol = "BANKNIFTY",
+        name = "NIFTY BANK",
+        expiry = "",
+        strike = -1.0,
+        lot_size = 15L,
+        instrument_type = "INDEX",
+        exch_seg = "NSE",
+        tick_size = 0.05,
+      )
+      database.instrumentsQueries.upsertInstrument(
+        token = "99926037",
+        symbol = "FINNIFTY",
+        name = "NIFTY FIN SERVICE",
+        expiry = "",
+        strike = -1.0,
+        lot_size = 25L,
+        instrument_type = "INDEX",
+        exch_seg = "NSE",
+        tick_size = 0.05,
+      )
+      database.instrumentsQueries.upsertInstrument(
+        token = "99919000",
+        symbol = "SENSEX",
+        name = "BSE SENSEX",
+        expiry = "",
+        strike = -1.0,
+        lot_size = 10L,
+        instrument_type = "INDEX",
+        exch_seg = "BSE",
+        tick_size = 0.05,
+      )
+      database.instrumentsQueries.upsertInstrument(
+        token = "2885",
+        symbol = "RELIANCE",
+        name = "RELIANCE INDUSTRIES",
+        expiry = "",
+        strike = -1.0,
+        lot_size = 1L,
+        instrument_type = "EQ",
+        exch_seg = "NSE",
+        tick_size = 0.05,
+      )
+      database.instrumentsQueries.upsertInstrument(
+        token = "1333",
+        symbol = "HDFCBANK",
+        name = "HDFC BANK",
+        expiry = "",
+        strike = -1.0,
+        lot_size = 1L,
+        instrument_type = "EQ",
+        exch_seg = "NSE",
+        tick_size = 0.05,
+      )
+      database.instrumentsQueries.upsertInstrument(
+        token = "11536",
+        symbol = "TCS",
+        name = "TATA CONSULTANCY SERVICES",
+        expiry = "",
+        strike = -1.0,
+        lot_size = 1L,
+        instrument_type = "EQ",
+        exch_seg = "NSE",
+        tick_size = 0.05,
+      )
+      database.instrumentsQueries.upsertInstrument(
+        token = "1594",
+        symbol = "INFY",
+        name = "INFOSYS",
+        expiry = "",
+        strike = -1.0,
+        lot_size = 1L,
+        instrument_type = "EQ",
+        exch_seg = "NSE",
+        tick_size = 0.05,
+      )
+      database.instrumentsQueries.upsertInstrument(
+        token = "3045",
+        symbol = "SBIN",
+        name = "STATE BANK OF INDIA",
+        expiry = "",
+        strike = -1.0,
+        lot_size = 1L,
+        instrument_type = "EQ",
+        exch_seg = "NSE",
+        tick_size = 0.05,
+      )
+    }
+  }
+
   suspend fun getSettingsSnapshot(): AppSettingsState =
     withContext(Dispatchers.IO) {
       database.appSettingsQueries.getSettings().executeAsOneOrNull()?.toDomain()
@@ -654,38 +758,35 @@ class TerminalRepository(
         var totalInstruments = database.instrumentsQueries.countInstruments().executeAsOne()
         if (totalInstruments == 0L || forceRefreshInstruments) {
           onProgress("Downloading OpenAPIScripMaster.json...")
-          val instrumentList =
-            smartApiAdapter.fetchInstrumentMaster().getOrElse { error ->
-              database.appSettingsQueries.updateSyncStatus(
-                last_sync_status = "Master download failed: ${error.message}",
-                last_sync_at = currentTimeMillis(),
-                updated_at = currentTimeMillis(),
-              )
-              return@withContext Result.failure(error)
-            }
-
-          onProgress("Indexing ${instrumentList.size} instruments in SQLite...")
-          database.transaction {
-            if (forceRefreshInstruments) {
-              database.instrumentsQueries.clearInstruments()
-            }
-            instrumentList.forEach { dto ->
-              if (dto.token.isNotBlank() && dto.symbol.isNotBlank() && dto.exch_seg.isNotBlank()) {
-                database.instrumentsQueries.upsertInstrument(
-                  token = dto.token,
-                  symbol = dto.symbol,
-                  name = dto.name,
-                  expiry = dto.expiry,
-                  strike = dto.strike.toDoubleOrNull() ?: -1.0,
-                  lot_size = dto.lotsize.toLongOrNull() ?: 1L,
-                  instrument_type = dto.instrumenttype,
-                  exch_seg = dto.exch_seg,
-                  tick_size = dto.tick_size.toDoubleOrNull() ?: 0.05,
-                )
+          val instrumentResult = smartApiAdapter.fetchInstrumentMaster()
+          val instrumentList = instrumentResult.getOrNull()
+          if (instrumentList != null && instrumentList.isNotEmpty()) {
+            onProgress("Indexing ${instrumentList.size} instruments in SQLite...")
+            database.transaction {
+              if (forceRefreshInstruments) {
+                database.instrumentsQueries.clearInstruments()
+              }
+              instrumentList.forEach { dto ->
+                if (dto.token.isNotBlank() && dto.symbol.isNotBlank() && dto.exch_seg.isNotBlank()) {
+                  database.instrumentsQueries.upsertInstrument(
+                    token = dto.token,
+                    symbol = dto.symbol,
+                    name = dto.name,
+                    expiry = dto.expiry,
+                    strike = dto.strike.toDoubleOrNull() ?: -1.0,
+                    lot_size = dto.lotsize.toLongOrNull() ?: 1L,
+                    instrument_type = dto.instrumenttype,
+                    exch_seg = dto.exch_seg,
+                    tick_size = dto.tick_size.toDoubleOrNull() ?: 0.05,
+                  )
+                }
               }
             }
+            totalInstruments = database.instrumentsQueries.countInstruments().executeAsOne()
+          } else if (totalInstruments == 0L) {
+            seedFallbackBenchmarkInstruments()
+            totalInstruments = database.instrumentsQueries.countInstruments().executeAsOne()
           }
-          totalInstruments = database.instrumentsQueries.countInstruments().executeAsOne()
         }
 
         val candleCount =
